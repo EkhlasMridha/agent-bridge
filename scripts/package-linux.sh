@@ -13,7 +13,7 @@ else
   cargo build --release --target x86_64-unknown-linux-musl
   cp "${CARGO_TARGET_DIR:-target}/x86_64-unknown-linux-musl/release/agentbridge" "$STAGE/agentbridge"
 fi
-cp dist-src-linux/* "$STAGE/"; chmod +x "$STAGE"/{agentbridge,install.sh,uninstall.sh}
+cp scripts/templates/linux/* "$STAGE/"; chmod +x "$STAGE"/{agentbridge,install.sh,uninstall.sh}
 cp -r integrations "$STAGE/"; cp docs/SETUP_GUIDE.md docs/provider-capabilities.md "$STAGE/"
 tar -C dist -czf "dist/$NAME.tar.gz" "$NAME"
 ( cd dist && sha256sum "$NAME.tar.gz" | tee "$NAME.SHA256SUMS.txt" )

@@ -11,7 +11,7 @@ $stage = Join-Path $root "dist\AgentBridge-$ver-win-x64"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item "$env:CARGO_TARGET_DIR\release\agentbridge.exe" $stage
-Copy-Item "$root\dist-src\*" $stage
+Copy-Item "$root\scripts\templates\windows\*" $stage
 Copy-Item "$root\integrations" $stage -Recurse
 Copy-Item "$root\docs\SETUP_GUIDE.md","$root\docs\provider-capabilities.md" $stage
 $zip = "$stage.zip"

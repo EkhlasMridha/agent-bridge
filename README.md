@@ -57,7 +57,7 @@ Details: [docs/provider-capabilities.md](docs/provider-capabilities.md), [docs/S
 
 ## Quick start
 
-1. Get a package for your OS (build one below or receive one), extract it.
+1. Get the installation file for your OS (receive one, or [build it yourself](#building-the-installation-file-windows-or-linux)) and extract it.
 2. Preview, then install (per user, no admin/root):
    - Windows: `powershell -ExecutionPolicy Bypass -File install.ps1 -DryRun` then without `-DryRun`
    - Linux: `./install.sh --dry-run` then `./install.sh`
@@ -79,18 +79,48 @@ cargo test                     # simulated end-to-end tests (not provider eviden
 ```
 On Windows, if the build fails removing `.rcgu.o` files, set `CARGO_INCREMENTAL=0` and a `CARGO_TARGET_DIR` outside the synced folder.
 
-## Building installable packages (Windows and Linux)
-`dist/` is git-ignored; regenerate packages per platform. Each script builds the binary and writes a shareable archive plus SHA256 file into `dist/`.
+## Building the installation file (Windows or Linux)
 
-| Target | Build on | Command | Output |
-|---|---|---|---|
-| Windows x64 | Windows + Rust (MSVC) | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` | `dist\AgentBridge-<ver>-win-x64.zip` (`install.ps1`, `uninstall.ps1`) |
-| Linux x64 (static musl, any distro) | Linux, or Windows/macOS with Docker | `bash scripts/package-linux.sh` | `dist/AgentBridge-<ver>-linux-x64.tar.gz` (`install.sh`, `uninstall.sh`) |
+An "installation file" is a zip (Windows) or tar.gz (Linux) containing the program plus an installer script. You build it from this repository; the output lands in `dist/` (not committed to git).
 
-- Linux packaging uses Docker if available; otherwise install the musl target (`rustup target add x86_64-unknown-linux-musl`, `musl-tools`). On Windows run it from Git Bash or WSL.
-- Edit installer templates in `dist-src/` (Windows) and `dist-src-linux/` (Linux), not in `dist/`.
-- Other architectures: build with the matching Rust `--target` and reuse the Linux templates.
-- Platform differences: the Windows installer adds a `claude` function to your PowerShell profile; the Linux one adds it to `~/.bashrc`/`~/.zshrc` (fish users add `--dangerously-load-development-channels server:agentbridge` themselves). Data lives in `%LOCALAPPDATA%\AgentBridge` or `~/.local/share/AgentBridge`; on Linux the token file is mode `0600`.
+### Windows package (`.zip`)
+Build on a Windows PC.
+
+1. Install [Rust](https://rustup.rs) (the default MSVC toolchain; it will ask you to install the Visual Studio C++ Build Tools if missing).
+2. Open PowerShell in the project folder and run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts\package.ps1
+   ```
+3. Result: `dist\AgentBridge-<version>-win-x64.zip` and a `.SHA256SUMS.txt` next to it.
+4. Share the zip. The recipient extracts it and runs `install.ps1` (see [Quick start](#quick-start)).
+
+### Linux package (`.tar.gz`)
+Build on Linux, or on Windows/macOS with Docker. The result is a static binary that runs on any x86-64 Linux distribution.
+
+**Option A: with Docker (works from Windows, macOS or Linux; easiest)**
+1. Install and start Docker (Docker Desktop on Windows/macOS).
+2. Run from the project folder (on Windows use **Git Bash**, not PowerShell, because PowerShell's `bash` is WSL):
+   ```bash
+   bash scripts/package-linux.sh
+   ```
+   The first run downloads the `rust` image and takes a few minutes.
+
+**Option B: natively on Linux (no Docker)**
+1. Install Rust (`curl https://sh.rustup.rs -sSf | sh`) and the musl tools: `sudo apt install musl-tools` (Debian/Ubuntu) or your distro's equivalent.
+2. Add the target and build the package:
+   ```bash
+   rustup target add x86_64-unknown-linux-musl
+   bash scripts/package-linux.sh
+   ```
+
+Result for both options: `dist/AgentBridge-<version>-linux-x64.tar.gz` plus `.SHA256SUMS.txt`. The recipient runs `tar xzf <file>`, then `./install.sh` (see [Quick start](#quick-start)).
+
+### Good to know
+- Both packages contain: the program, `install` and `uninstall` scripts, a short `README.txt`, the setup guide, and the `CLAUDE.md` / `AGENTS.md` sections.
+- The packages are **unsigned**; share the SHA256 so people can verify the download.
+- Other CPU types (for example Linux arm64): build with the matching Rust `--target` and reuse the Linux templates.
+- To change what the installers do, edit the templates in `scripts/templates/windows/` and `scripts/templates/linux/`, then rebuild.
+- Windows installs add a `claude` function to your PowerShell profile; Linux installs add it to `~/.bashrc` / `~/.zshrc` (fish users add `--dangerously-load-development-channels server:agentbridge` themselves). Data lives in `%LOCALAPPDATA%\AgentBridge` or `~/.local/share/AgentBridge`; on Linux the token file is mode `0600`.
 
 ## Security
 Loopback only; random token in a per-user file; no shell strings are built from message text; no permission-skipping flags are used. Relayed text is labelled as agent-originated, but that label is advisory to the model: **native permission prompts remain the real control**. The channel development flag skips Anthropic's allowlist, so use it only for this local server. A process running as the same user can read the token file.
@@ -102,4 +132,4 @@ Loopback only; random token in a per-user file; no shell strings are built from 
 - After `daemon restart`, restart running sessions (no auto-reconnect yet).
 
 ## Repository map
-`src/` Rust source · `tests/` simulated end-to-end tests · `integrations/` CLAUDE.md / AGENTS.md sections · `docs/` setup guide, capability matrix, feasibility report · `scripts/` packaging · `dist-src*/` installer templates · `requirements.md` the original specification (it uses the working title "AgentRelay"; the project is now called AgentBridge).
+`src/` Rust source · `tests/` simulated end-to-end tests · `integrations/` CLAUDE.md / AGENTS.md sections · `docs/` setup guide, capability matrix, feasibility report · `scripts/` packaging scripts and installer templates · `requirements.md` the original specification (it uses the working title "AgentRelay"; the project is now called AgentBridge).

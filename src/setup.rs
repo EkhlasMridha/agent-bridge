@@ -124,32 +124,48 @@ fn setup_claude(dry: bool, uninstall: bool, wrapper: bool) -> Result<bool> {
         );
         return Ok(false);
     }
-    let args: Vec<String> = if uninstall {
-        vec![
+    let remove: Vec<String> = ["mcp", "remove", "--scope", "user", "agentbridge"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let add: Vec<String> = ["mcp", "add", "--scope", "user", "agentbridge", "--"]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([
+            exe(),
             "mcp".into(),
-            "remove".into(),
-            "--scope".into(),
-            "user".into(),
-            "agentbridge".into(),
-        ]
-    } else {
-        ["mcp", "add", "--scope", "user", "agentbridge", "--"]
-            .iter()
-            .map(|s| s.to_string())
-            .chain([
-                exe(),
-                "mcp".into(),
-                "serve".into(),
-                "--provider".into(),
-                "claude".into(),
-            ])
-            .collect()
-    };
-    println!("  $ claude {}", args.join(" "));
-    if !dry && present {
-        let st = std::process::Command::new("claude").args(&args).status()?;
-        if !st.success() {
-            return Err(anyhow!("claude MCP registration/removal exited with {st}"));
+            "serve".into(),
+            "--provider".into(),
+            "claude".into(),
+        ])
+        .collect();
+    // Idempotent: an existing registration (re-run or upgrade) is replaced, never an error;
+    // removing one that is not there is a no-op.
+    let registered = present
+        && std::process::Command::new("claude")
+            .args(["mcp", "get", "agentbridge"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    let mut steps: Vec<&Vec<String>> = vec![];
+    if registered {
+        steps.push(&remove);
+    }
+    if !uninstall {
+        steps.push(&add);
+    } else if !registered {
+        println!("  agentbridge is not registered with claude; nothing to remove");
+    }
+    for args in steps {
+        println!("  $ claude {}", args.join(" "));
+        if !dry && present {
+            let st = std::process::Command::new("claude").args(args).status()?;
+            if !st.success() {
+                return Err(anyhow!("claude MCP registration/removal exited with {st}"));
+            }
         }
     }
     if wrapper {

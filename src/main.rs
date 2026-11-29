@@ -10,10 +10,18 @@ mod store;
 use clap::{Parser, Subcommand};
 use serde_json::{json, Value};
 
+/// "0.1.0 (a1b2c3d)": package version plus the git commit it was built from (`-dirty` if uncommitted edits).
+pub const BUILD_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("AGENTBRIDGE_BUILD"),
+    ")"
+);
+
 #[derive(Parser)]
 #[command(
     name = "agentbridge",
-    version,
+    version = BUILD_VERSION,
     about = "Local MCP relay for autonomous Claude Code <-> Codex task delegation"
 )]
 struct Cli {

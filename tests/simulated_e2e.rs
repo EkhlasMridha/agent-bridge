@@ -513,3 +513,18 @@ fn codex_thread_messages_wake_hold_and_rate_limit() {
     let off = send(&mut a, "no wake please");
     assert_eq!(off["delivery"], "queued_in_inbox", "{off}");
 }
+
+#[test]
+fn build_version_is_reported_by_cli_and_daemon() {
+    let dir = std::env::temp_dir().join(format!("agentbridge-ver-{}", std::process::id()));
+    let home = dir.to_str().unwrap().to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _stop = StopDaemon(home.clone());
+    let v = cli(&home, &["--version"]);
+    // "agentbridge 0.1.0 (<commit>)"
+    assert!(v.contains(" (") && v.trim_end().ends_with(')'), "{v}");
+    let build = v.trim().trim_start_matches("agentbridge ").to_string();
+    cli(&home, &["daemon", "start"]);
+    let st = cli(&home, &["daemon", "status"]);
+    assert!(st.contains(&build), "daemon should report its build {build}: {st}");
+}

@@ -1345,7 +1345,7 @@ impl Hub {
     pub fn daemon_status(&self) -> R {
         let db = self.db.lock().unwrap();
         Ok(
-            json!({"pid": std::process::id(), "connected": self.conns.lock().unwrap().keys().collect::<Vec<_>>(),
+            json!({"pid": std::process::id(), "version": crate::BUILD_VERSION, "connected": self.conns.lock().unwrap().keys().collect::<Vec<_>>(),
                   "paused": db.kv_get("paused").as_deref() == Some("1"),
                   "emergency_stop": db.kv_get("emergency_stop").as_deref() == Some("1"),
                   "autonomy": db.kv_get("autonomy").unwrap_or_else(|| "auto".into()),

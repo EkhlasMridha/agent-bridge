@@ -554,21 +554,33 @@ pub async fn doctor() {
     println!("  claude:    {}", version_of("claude"));
     println!("  codex:     {}", version_of("codex"));
     println!("  data dir:  {}", crate::store::data_dir().display());
+    println!("  this exe:  {}", crate::BUILD_VERSION);
     match crate::daemon::Client::connect().await {
         Ok(c) => match c.call("status", serde_json::json!({})).await {
-            Ok(s) => println!(
-                "  daemon:    running (pid {}, {} agents, {} queued, {} active)",
-                s["pid"], s["agents"], s["queued"], s["active"]
-            ),
+            Ok(s) => {
+                println!(
+                    "  daemon:    running (pid {}, {} agents, {} queued, {} active)",
+                    s["pid"], s["agents"], s["queued"], s["active"]
+                );
+                let dv = s["version"].as_str().unwrap_or("unknown (older build)");
+                println!("  daemon build: {dv}");
+                if dv != crate::BUILD_VERSION {
+                    println!(
+                        "  WARNING:   the running daemon is not this build. To switch: close your Claude/Codex sessions, \
+                         run `agentbridge daemon restart`, then reopen them."
+                    );
+                }
+            }
             Err(e) => println!("  daemon:    reachable but error {e}"),
         },
         Err(_) => println!("  daemon:    not running"),
     }
+    // `mcp get` answers instantly; `mcp list` health-checks every server you have (seconds)
     let cl = std::process::Command::new("claude")
-        .args(["mcp", "list"])
+        .args(["mcp", "get", "agentbridge"])
+        .stdin(std::process::Stdio::null())
         .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("agentbridge"))
+        .map(|o| o.status.success())
         .unwrap_or(false);
     let cx = std::fs::read_to_string(codex_config_path())
         .ok()

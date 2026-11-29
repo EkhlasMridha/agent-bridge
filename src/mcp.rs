@@ -108,16 +108,48 @@ pub async fn serve(o: GatewayOpts) -> Result<()> {
         }
     });
 
-    let reg_params = |alias: &str| {
-        json!({"alias": alias, "provider": o.provider, "client": "cli", "role": o.role, "project": o.project,
-               "workspace": o.workspace, "native_session_id": o.native_session_id,
-               "capabilities": o.capabilities, "channel": o.channel, "activation": o.activation,
-               "pid": std::process::id()})
+    let project = if o.project.is_empty() {
+        auto_project(&o.workspace)
+    } else {
+        o.project.clone()
     };
-    if let Some(a) = &o.alias {
-        match client.call("register", reg_params(a)).await {
-            Ok(_) => *registered.lock().await = true,
-            Err(e) => eprintln!("agentrelay: registration failed: {e}"),
+    // optional hint only; not verified that Claude exports this to MCP servers
+    let native = if !o.native_session_id.is_empty() {
+        o.native_session_id.clone()
+    } else if o.provider == "claude" {
+        std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let reg_params = |alias: &str| {
+        json!({"alias": alias, "provider": o.provider, "client": "cli", "role": o.role, "project": project,
+               "workspace": o.workspace, "native_session_id": native,
+               "capabilities": o.capabilities, "channel": o.channel, "activation": o.activation,
+               "pid": std::process::id(), "auto_alias": o.alias.is_none()})
+    };
+    // zero-config identity: explicit alias if given, otherwise <provider>:<repo-folder>[-N]
+    let cur_alias = Arc::new(std::sync::Mutex::new(String::new()));
+    let base = match &o.alias {
+        Some(a) => a.clone(),
+        None => format!("{}:{}", o.provider, slug(&auto_project(&o.workspace))),
+    };
+    for n in 1..=20 {
+        let cand = if n == 1 || o.alias.is_some() {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        };
+        match client.call("register", reg_params(&cand)).await {
+            Ok(_) => {
+                *cur_alias.lock().unwrap() = cand;
+                *registered.lock().await = true;
+                break;
+            }
+            Err(e) if e["code"] == "ALIAS_IN_USE" && o.alias.is_none() => continue,
+            Err(e) => {
+                eprintln!("agentrelay: registration failed: {e}");
+                break;
+            }
         }
     }
 
@@ -185,11 +217,19 @@ pub async fn serve(o: GatewayOpts) -> Result<()> {
                 let (client, out_tx, registered) =
                     (client.clone(), out_tx.clone(), registered.clone());
                 let params = req["params"].clone();
-                let reg = reg_params(o.alias.as_deref().unwrap_or(""));
+                let reg = reg_params(&cur_alias.lock().unwrap());
+                let cur = cur_alias.clone();
                 tokio::spawn(async move {
                     let name = params["name"].as_str().unwrap_or("").to_string();
                     let args = params.get("arguments").cloned().unwrap_or(json!({}));
                     let r = call_tool(&client, &registered, &reg, &name, args).await;
+                    if name == "relay_register_agent" {
+                        if let Ok(v) = &r {
+                            if let Some(a) = v["agent"]["alias"].as_str() {
+                                *cur.lock().unwrap() = a.to_string();
+                            }
+                        }
+                    }
                     let (text, is_err) = match r {
                         Ok(v) => (v, false),
                         Err(e) => (e, true),
@@ -328,5 +368,46 @@ async fn call_tool(
         }
         "relay_get_capabilities" => Ok(crate::caps::list(a["provider"].as_str())),
         _ => Err(json!({"code": "UNKNOWN_TOOL", "message": name})),
+    }
+}
+
+/// Project = nearest git root folder name, else the working-directory folder name.
+pub fn auto_project(workspace: &str) -> String {
+    let mut p = std::path::PathBuf::from(workspace);
+    let start = p.clone();
+    loop {
+        if p.join(".git").exists() {
+            return p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+        }
+        if !p.pop() {
+            break;
+        }
+    }
+    start
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "default".into())
+}
+
+pub fn slug(s: &str) -> String {
+    let t: String = s
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let t = t.trim_matches('-');
+    if t.is_empty() {
+        "session".into()
+    } else {
+        t.chars().take(40).collect()
     }
 }

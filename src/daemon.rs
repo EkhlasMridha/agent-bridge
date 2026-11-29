@@ -24,6 +24,11 @@ pub async fn run_daemon() -> Result<()> {
     }
     let dir = data_dir();
     std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     let hub = Hub::new(Store::open(&dir.join("relay.db"))?);
     let listener = TcpListener::bind("127.0.0.1:0").await?; // loopback only
     let port = listener.local_addr()?.port();
@@ -32,9 +37,9 @@ pub async fn run_daemon() -> Result<()> {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    std::fs::write(
-        info_path(),
-        json!({"port": port, "token": token, "pid": std::process::id()}).to_string(),
+    write_private(
+        &info_path(),
+        &json!({"port": port, "token": token, "pid": std::process::id()}).to_string(),
     )?;
     tracing::info!(port, "agentrelay daemon listening on 127.0.0.1");
     loop {
@@ -163,7 +168,13 @@ fn handle(
     match method {
         "register" => {
             let r = hub.register(p, tx.clone(), conn_id)?;
-            *alias = r["agent"]["alias"].as_str().map(String::from);
+            let new = r["agent"]["alias"].as_str().map(String::from);
+            if let Some(old) = alias.as_ref() {
+                if Some(old) != new.as_ref() {
+                    hub.disconnect(old, conn_id);
+                }
+            }
+            *alias = new;
             Ok(r)
         }
         "list" => hub.list(p),
@@ -346,6 +357,11 @@ pub async fn connect_or_start() -> Result<(Client, mpsc::UnboundedReceiver<Value
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0000_0008 | 0x0800_0000); // DETACHED_PROCESS | CREATE_NO_WINDOW
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0); // own process group: survives the terminal/host closing
+    }
     cmd.spawn()?;
     for _ in 0..40 {
         tokio::time::sleep(std::time::Duration::from_millis(150)).await;
@@ -354,4 +370,23 @@ pub async fn connect_or_start() -> Result<(Client, mpsc::UnboundedReceiver<Value
         }
     }
     Err(anyhow!("could not start or reach the AgentRelay daemon"))
+}
+
+/// Write a file readable only by the current user (0600 on unix, created that way to avoid a race).
+fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    let mut f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?; // also fix a pre-existing file
+    }
+    f.write_all(content.as_bytes())
 }

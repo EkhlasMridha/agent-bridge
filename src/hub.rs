@@ -169,7 +169,13 @@ impl Hub {
                 "alias must be '<provider>:<name>' with provider claude|codex, name [A-Za-z0-9._-]",
             );
         }
-        if self.conns.lock().unwrap().contains_key(&alias) {
+        if self
+            .conns
+            .lock()
+            .unwrap()
+            .get(&alias)
+            .is_some_and(|c| c.id != conn_id)
+        {
             return err(
                 "ALIAS_IN_USE",
                 format!("{alias} is currently held by a live connection"),
@@ -210,7 +216,11 @@ impl Hub {
             let prev = db.get_agent(&alias);
             if let Some(pv) = &prev {
                 let pn = s(pv, "native_session_id");
-                if !pn.is_empty() && !native.is_empty() && pn != native {
+                let auto = p
+                    .get("auto_alias")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !auto && !pn.is_empty() && !native.is_empty() && pn != native {
                     return err(
                         "ALIAS_COLLISION",
                         format!("{alias} is bound to a different native session"),

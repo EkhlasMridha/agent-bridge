@@ -1,64 +1,105 @@
 # AgentRelay
 
-Local MCP relay that lets Claude Code and Codex sessions delegate tasks to each other. Rust, SQLite, no Docker/Node/Python. See `requirements.md` for the full spec.
+**Let your AI coding agents work together.** AgentRelay is a small local program that lets a Claude Code session hand a task to a Codex session (and the other way round), get the result back, and carry on, without you copying and pasting between windows.
 
-## Honest status (2026-11-29)
+You say, in Claude: *"Ask the Codex researcher to collect PLA material data."* Claude finds the Codex session through AgentRelay, delegates the task, and, when the result comes back, continues its own work.
+
+Single native binary (~3 MB), written in Rust. No Docker, Node, Python or cloud service needed to run it. Windows and Linux.
+
+> **Read this first: current status.** The relay itself is built and tested with *simulated* agents. It has **not** yet been proven against real Claude/Codex sessions, so "idle session wakes up by itself" is a goal, not a verified feature. See [Honest status](#honest-status).
+
+---
+
+## What makes it different
+
+- **Cross-provider.** Claude ↔ Codex, Claude ↔ Claude, Codex ↔ Codex through one shared local daemon.
+- **Built on open interfaces, not hacks.** It is a standard MCP server. For Claude it also acts as a *channel* (Anthropic's documented way to push events into a running session). For Codex it uses MCP tools plus an experimental, clearly labelled activation path. No keystroke simulation, no screen scraping, no permission-bypass flags.
+- **Honest by design.** It never reports success it hasn't observed. *Documented* and *locally verified* are tracked separately per capability (`agentrelay capabilities list`). A task is `running` only when the recipient actually confirms it; delivery alone shows `delivered` / `activation unconfirmed`. If you demand a live session and activation isn't verified, you get a clear error, never a silent fallback to some other session.
+- **Install once, forget it.** Sessions register themselves with no configuration. Names default to `claude:<repo-folder>` / `codex:<repo-folder>` (`-2`, `-3` for extra sessions). The daemon starts on demand.
+- **Safe by default.** Loopback-only, token-authenticated; sender identity comes from the authenticated connection (can't be spoofed through tool arguments); relayed messages are labelled as coming from an agent, not the human; native permission prompts are untouched.
+- **Guard-railed autonomy.** Agents can't run away: delegation depth limit, loop detection (A→B→A), circular-wait (deadlock) detection, rate limits, message size limits, per-conversation caps, project isolation, a global emergency stop, and a per-agent off switch.
+- **Persistent and crash-aware.** SQLite (WAL). Pending work survives restarts. After a crash, work that may already be running is flagged `needs_reconcile` and **never blindly re-executed**.
+- **Lightweight.** Measured on this PC (release build, idle, no agents): 8.4 MB working set, no CPU use over 10 s.
+- **Reversible.** Setup supports dry-run, backs up every file it edits, preserves your existing MCP servers, and fully uninstalls.
+
+## How it works
+
+```
+Claude session --stdio--> agentrelay mcp serve (also a "channel") --\
+Codex  session --stdio--> agentrelay mcp serve                    ---+--> daemon (127.0.0.1 + token, SQLite)
+You (CLI) --> agentrelay invoke / tasks / pause ...              ---/
+```
+
+1. Each session launches `agentrelay mcp serve` as its MCP server. It auto-starts one shared daemon per user and registers the session.
+2. An agent calls `relay_list_agents` → `relay_invoke_agent`. The daemon checks permissions and limits, stores the task, and gives the recipient an *execution lease* (one active task per agent; others queue, so a busy agent is never interrupted).
+3. For Claude, the gateway pushes the task into the session as a channel event. The recipient reports progress, may ask clarifying questions, then calls `relay_complete_task`.
+4. The result is delivered back to the sender automatically (duplicate completions are ignored), and the lease is released for the next queued task.
+
+Modes: **async** (default: delegate and move on, result is pushed back), **sync** (wait with a timeout and deadlock detection), **fire-and-forget**.
+
+### Tools exposed to agents
+`relay_register_agent`, `relay_list_agents`, `relay_invoke_agent`, `relay_send_message`, `relay_reply`, `relay_report_progress`, `relay_complete_task`, `relay_get_task_status`, `relay_wait_for_response`, `relay_cancel_task`, `relay_get_conversation`, `relay_get_agent_status`, `relay_get_inbox`, `relay_broadcast`, `relay_get_capabilities`.
+
+## Honest status
 
 | Area | Status |
 |---|---|
-| Daemon, registry, router, invocation engine, SQLite, CLI, MCP stdio gateway (15 tools), safety limits, setup/doctor | **Implemented; tested with simulated agents only** (`cargo test`) |
-| Claude live-session activation via `claude/channel` | **Implemented per docs; NOT verified against a real Claude session** |
-| Codex activation | **Experimental** (`codex queue`), **NOT verified**; default is messaging-only |
-| Real-provider acceptance tests A–M | **NOT_TESTED** |
-| Streamable HTTP transport, Ratatui dashboard, UI Automation, ConPTY, git worktrees/file leases, gateway auto-reconnect after daemon restart, native-event result capture, multi-OS IPC | **Not implemented** |
-| Benchmarks | Only: idle daemon 8.4 MB working set, 0 CPU-s over 10 s, 0 agents, release build, this PC. Latency/20-session/1000-queue targets **not measured**. |
+| Daemon, registry, routing, task engine, persistence, CLI, MCP gateway, safety limits, setup/doctor | **Implemented. Tested with simulated agents** (`cargo test`, Windows). Not provider evidence. |
+| Claude: push into a live session via the `claude/channel` capability | **Implemented from the documentation. NOT verified** against a real session (research preview; needs an interactive launch with a development flag, and your org must allow channels). |
+| Codex: waking an idle session | **NOT verified.** Default is inbox-only. An experimental `codex queue` path exists but is untested. |
+| Real-provider acceptance tests | **Not run.** Run the short test in [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md). |
+| Linux | The same 2 simulated tests **pass on Linux** (static musl build in a Docker container). The Linux installer scripts and package have **not been run yet**; no real Claude/Codex test on Linux. macOS untested. |
+| Not built | Streamable-HTTP transport, terminal dashboard, UI Automation / ConPTY fallbacks, git-worktree & file leases, gateway auto-reconnect after a daemon restart, capture of results from native provider events, `attach`/`launch` commands. |
 
-A passing build is not evidence that Claude or Codex will act on a relayed task. `agentrelay capabilities list` shows what is documented vs. locally verified (currently nothing is verified). A task is reported `running` only after the recipient calls `relay_report_progress`/`relay_complete_task`; channel delivery alone yields `delivered` + `activation_status: unconfirmed`.
+Benchmarks are limited to the single idle measurement above; latency, 20-session and 1,000-message targets are not measured. Cancelling a task only updates the relay's record; it does not interrupt the other agent's current turn. Provider traffic still goes to Anthropic/OpenAI cloud services; AgentRelay itself is local and sends no telemetry.
 
-## Build
-```
-cargo build --release          # target\release\agentrelay.exe (~3 MB)
-cargo test                     # simulated e2e (not provider evidence)
-```
-(If the build fails removing `.rcgu.o` files on Windows, set `CARGO_INCREMENTAL=0` and/or a `CARGO_TARGET_DIR` outside the synced/scanned folder.)
+Details: [docs/provider-capabilities.md](docs/provider-capabilities.md), [docs/STAGE_0_FEASIBILITY_REPORT.md](docs/STAGE_0_FEASIBILITY_REPORT.md).
 
-## Use
-```
-agentrelay setup all --dry-run      # then without --dry-run; --uninstall to revert
-agentrelay setup instructions --provider claude --file CLAUDE.md   # merges a marked section, never overwrites
-agentrelay doctor
-```
-Claude session (interactive; channel flag is ignored with `-p`):
-```
-$env:AGENTRELAY_ALIAS='claude:engineer'; $env:AGENTRELAY_PROJECT='myproj'
-claude --dangerously-load-development-channels server:agentrelay
-```
-Codex: after `setup codex`, restart Codex; have the agent call `relay_register_agent` (alias `codex:researcher`) — Desktop can't take a per-thread alias from env. Optional experimental activation: `AGENTRELAY_ACTIVATION=codex-queue AGENTRELAY_SESSION_ID=<thread id|name>`.
+## Quick start
 
-CLI: `daemon start|stop|restart|status`, `agents list|status`, `invoke`, `send`, `tasks list|status|cancel`, `conversations show`, `pause|resume|emergency-stop`, `activation <alias> on|off`, `capabilities list|record`, `logs`, `prune`. (`attach`, `launch`, `dashboard`, `capabilities verify` from the spec are not implemented.)
+1. Get a package for your OS (build one below or receive one), extract it.
+2. Preview, then install (per user, no admin/root):
+   - Windows: `powershell -ExecutionPolicy Bypass -File install.ps1 -DryRun` then without `-DryRun`
+   - Linux: `./install.sh --dry-run` then `./install.sh`
+3. **Restart Codex and open a new terminal.** Sessions already open can't be hooked in; reopen them (`claude --resume`, `codex resume`) to keep history.
+4. Use Claude/Codex as normal. Accept Claude's development-channel dialog when it appears.
+5. Check: `agentrelay doctor`, `agentrelay agents list`.
 
-## Architecture
+Full walkthrough and the verification test: [docs/SETUP_GUIDE.md](docs/SETUP_GUIDE.md).
+
+## Everyday commands
+`agentrelay doctor` · `agents list|status` · `tasks list|status|cancel` · `invoke --to <alias> --instruction ...` · `send` · `conversations show` · `pause` / `resume` / `emergency-stop` · `activation <alias> on|off` · `capabilities list|record` · `logs` · `setup all|claude|codex|instructions [--dry-run|--uninstall]`
+
+To teach agents the collaboration etiquette, merge the provided sections into your project: `agentrelay setup instructions --provider claude --file CLAUDE.md` (and `--provider codex --file AGENTS.md`). Existing files are never overwritten.
+
+## Build from source
 ```
-Claude session --stdio--> agentrelay mcp serve (channel) --\
-Codex  session --stdio--> agentrelay mcp serve           ---+--> 127.0.0.1 token-auth JSON-lines --> daemon (SQLite WAL)
-human --> agentrelay CLI -------------------------------/            codex adapter: `codex queue` (experimental)
+cargo build --release          # target/release/agentrelay[.exe]
+cargo test                     # simulated end-to-end tests (not provider evidence)
 ```
-One daemon per user (`%LOCALAPPDATA%\AgentRelay`, `daemon.json` holds port+token). Gateways auto-start it. Sender identity = the authenticated connection's registered alias; tool arguments can't spoof it. Per-recipient execution lease: one active invocation, others queue. Limits: delegation depth 3, loop (chain) detection, 64 KB messages, 60 msgs/min/sender, 100 queued/agent, 20 reply hops, 200 msgs/conversation, circular-wait detection on sync waits, global pause/emergency-stop, per-agent activation switch. Delivery is at-least-once with idempotency keys and duplicate-completion suppression; after a crash, un-acked pushes are re-queued, delivered/running work is **flagged `needs_reconcile` and never re-executed**.
+On Windows, if the build fails removing `.rcgu.o` files, set `CARGO_INCREMENTAL=0` and a `CARGO_TARGET_DIR` outside the synced folder.
 
-Cancellation only updates the relay record; it does not interrupt a recipient's native turn (no verified mechanism).
+## Building installable packages (Windows and Linux)
+`dist/` is git-ignored; regenerate packages per platform. Each script builds the binary and writes a shareable archive plus SHA256 file into `dist/`.
 
-## Security notes
-Loopback only; random token file in the user profile (same-user processes can read it); no shell strings built from message content; no permission-bypass flags; relayed text is labelled as agent-originated and cannot expand permissions (advisory to the model — native prompts are the real control). The channel dev flag bypasses Anthropic's allowlist — use only for this local server. Provider traffic still goes to cloud model services; the system is not "offline".
+| Target | Build on | Command | Output |
+|---|---|---|---|
+| Windows x64 | Windows + Rust (MSVC) | `powershell -ExecutionPolicy Bypass -File scripts\package.ps1` | `dist\AgentRelay-<ver>-win-x64.zip` (`install.ps1`, `uninstall.ps1`) |
+| Linux x64 (static musl, any distro) | Linux, or Windows/macOS with Docker | `bash scripts/package-linux.sh` | `dist/AgentRelay-<ver>-linux-x64.tar.gz` (`install.sh`, `uninstall.sh`) |
 
-## Acceptance procedure (to be run by a human; results go in `docs/`)
-1. `agentrelay daemon start`; launch Claude A with the dev-channel flag and alias `claude:engineer`; register a second Claude as `claude:reviewer`.
-2. From the CLI: `agentrelay invoke --to claude:reviewer --instruction "Reply with the word PONG via relay_complete_task"`.
-3. Observe: does the idle reviewer session show the event *and start a turn* with no keystrokes? Does it call `relay_complete_task`? Does the engineer session continue on the pushed result?
-4. If yes: `agentrelay capabilities record claude idle_live_session_activation VERIFIED_NATIVE --evidence <transcript> --version 2.1.332`. If no, record FAILED/UNSUPPORTED with the observed error.
-5. Repeat for Codex (`codex queue`, App Server) and record honestly.
+- Linux packaging uses Docker if available; otherwise install the musl target (`rustup target add x86_64-unknown-linux-musl`, `musl-tools`). On Windows run it from Git Bash or WSL.
+- Edit installer templates in `dist-src/` (Windows) and `dist-src-linux/` (Linux), not in `dist/`.
+- Other architectures: build with the matching Rust `--target` and reuse the Linux templates.
+- Platform differences: the Windows installer adds a `claude` function to your PowerShell profile; the Linux one adds it to `~/.bashrc`/`~/.zshrc` (fish users add `--dangerously-load-development-channels server:agentrelay` themselves). Data lives in `%LOCALAPPDATA%\AgentRelay` or `~/.local/share/AgentRelay`; on Linux the token file is mode `0600`.
+
+## Security
+Loopback only; random token in a per-user file; no shell strings are built from message text; no permission-skipping flags are used. Relayed text is labelled as agent-originated, but that label is advisory to the model: **native permission prompts remain the real control**. The channel development flag skips Anthropic's allowlist, so use it only for this local server. A process running as the same user can read the token file.
 
 ## Troubleshooting
-- `daemon not running`: `agentrelay daemon start`; stale `daemon.json` is overwritten on start.
-- `ALIAS_IN_USE`: another live gateway holds that alias. `ALIAS_COLLISION`: alias bound to a different native session id.
-- Nothing arrives in Claude: confirm interactive launch with the dev flag, `/mcp` shows `agentrelay` connected, org allows channels, `claude --debug`.
-- After `daemon restart`, running gateways must be restarted (no auto-reconnect yet).
+- `daemon not running`: `agentrelay daemon start` (normally automatic).
+- Nothing reaches Claude: launched interactively through the wrapper (new terminal)? `/mcp` shows `agentrelay` connected? Org allows channels?
+- `ALIAS_IN_USE`: another live session has that name. `CROSS_PROJECT_FORBIDDEN`: sessions are in different git repos; register with the same project.
+- After `daemon restart`, restart running sessions (no auto-reconnect yet).
+
+## Repository map
+`src/` Rust source · `tests/` simulated end-to-end tests · `integrations/` CLAUDE.md / AGENTS.md sections · `docs/` setup guide, capability matrix, feasibility report · `scripts/` packaging · `dist-src*/` installer templates · `requirements.md` the original specification.

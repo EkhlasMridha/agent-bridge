@@ -133,6 +133,9 @@ struct SetupArgs {
     dry_run: bool,
     #[arg(long)]
     uninstall: bool,
+    /// Do not install the PowerShell `claude` launch wrapper
+    #[arg(long)]
+    no_wrapper: bool,
     /// For `instructions`: file to merge the marked section into (never overwritten)
     #[arg(long)]
     file: Option<String>,
@@ -293,6 +296,7 @@ async fn main() -> anyhow::Result<()> {
             a.uninstall,
             a.file.as_deref(),
             &a.provider,
+            !a.no_wrapper,
         )?,
         Cmd::Agents { action } => match action {
             AgentsCmd::List {

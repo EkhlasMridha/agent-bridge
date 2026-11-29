@@ -304,3 +304,77 @@ fn relay_flows() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn zero_config_identity() {
+    let base = std::env::temp_dir().join(format!("agentrelay-auto-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let repo = base.join("My Repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let sub = repo.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    let home = base.join("home").to_str().unwrap().to_string();
+
+    let spawn = |cwd: &std::path::Path| -> Mcp {
+        let mut child = Command::new(bin())
+            .args(["mcp", "serve", "--provider", "claude"])
+            .current_dir(cwd)
+            .env("AGENTRELAY_HOME", &home)
+            .env_remove("AGENTRELAY_ALIAS")
+            .env_remove("AGENTRELAY_PROJECT")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = channel();
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for l in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&l) {
+                    let _ = tx.send(v);
+                }
+            }
+        });
+        let mut m = Mcp {
+            child,
+            rx,
+            notes: vec![],
+            next: 1,
+        };
+        m.rpc("initialize", json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "sim", "version": "0"}}));
+        m
+    };
+    let mut a = spawn(&repo);
+    let mut b = spawn(&sub); // same git repo, different cwd -> same project
+    let (_, l) = a.tool("relay_list_agents", json!({}));
+    let mut aliases: Vec<String> = l["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["alias"].as_str().unwrap().to_string())
+        .collect();
+    aliases.sort();
+    assert_eq!(aliases, vec!["claude:my-repo", "claude:my-repo-2"]);
+    assert_eq!(l["agents"][0]["project"], "My Repo");
+
+    // they can talk with zero configuration, and a session can rename itself/set a role later
+    let (e, _) = b.tool(
+        "relay_register_agent",
+        json!({"alias": "claude:reviewer", "role": "reviewer"}),
+    );
+    assert!(!e);
+    let (e, r) = a.tool(
+        "relay_invoke_agent",
+        json!({"recipient": "reviewer", "instruction": "hi"}),
+    );
+    assert!(!e, "{r}");
+    assert_eq!(r["recipient"], "claude:reviewer");
+    b.wait_note("task");
+
+    cli(&home, &["daemon", "stop"]);
+    for mut m in [a, b] {
+        let _ = m.child.kill();
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

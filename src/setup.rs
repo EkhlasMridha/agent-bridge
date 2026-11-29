@@ -31,12 +31,13 @@ pub fn run(
     uninstall: bool,
     file: Option<&str>,
     provider: &str,
+    wrapper: bool,
 ) -> Result<()> {
     match target {
-        "claude" => setup_claude(dry, uninstall),
+        "claude" => setup_claude(dry, uninstall, wrapper),
         "codex" => setup_codex(dry, uninstall),
         "all" => {
-            setup_claude(dry, uninstall)?;
+            setup_claude(dry, uninstall, wrapper)?;
             setup_codex(dry, uninstall)
         }
         "instructions" => {
@@ -57,12 +58,15 @@ pub fn run(
 }
 
 fn exe() -> String {
+    if let Ok(p) = std::env::var("AGENTRELAY_INSTALL_EXE") {
+        return p; // lets the installer preview the final path
+    }
     std::env::current_exe()
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "agentrelay".into())
 }
 
-fn setup_claude(dry: bool, uninstall: bool) -> Result<()> {
+fn setup_claude(dry: bool, uninstall: bool, wrapper: bool) -> Result<()> {
     println!("claude: {}", version_of("claude"));
     let args: Vec<String> = if uninstall {
         vec![
@@ -90,16 +94,86 @@ fn setup_claude(dry: bool, uninstall: bool) -> Result<()> {
         let st = std::process::Command::new("claude").args(&args).status()?;
         println!("  exit: {st}");
     }
+    if wrapper {
+        shell_wrapper(dry, uninstall)?;
+    }
     if !uninstall {
-        println!("\nNext steps (research-preview channel, custom channels are not allowlisted):");
-        println!("  1. Per session, choose an alias, then launch INTERACTIVELY (the flag is ignored with -p):");
         println!(
-            "       $env:AGENTRELAY_ALIAS='claude:engineer'; $env:AGENTRELAY_PROJECT='myproj'"
+            "\nNothing else to do per session: open a NEW terminal and run `claude` as usual."
         );
-        println!("       claude --dangerously-load-development-channels server:agentrelay");
-        println!("  2. Accept the development-channel confirmation. Team/Enterprise orgs must enable channels.");
-        println!("  3. Merge instructions:  agentrelay setup instructions --provider claude --file CLAUDE.md");
-        println!("  4. Automatic activation is UNTESTED until you run the acceptance procedure in docs/ and `agentrelay capabilities record`.");
+        println!("Sessions name themselves <provider>:<repo-folder> (-2, -3 for extra sessions in one repo).");
+        println!("Accept Claude's development-channel dialog when shown (research preview; your org must allow channels).");
+        println!("Optional: agentrelay setup instructions --provider claude --file CLAUDE.md");
+        println!("Automatic activation is UNTESTED until the acceptance test passes (docs/SETUP_GUIDE.md).");
+    }
+    Ok(())
+}
+
+const WRAP_BEGIN: &str = "# BEGIN AGENTRELAY";
+const WRAP_END: &str = "# END AGENTRELAY";
+#[cfg(windows)]
+const WRAP_BODY: &str = r#"function claude {
+    $skip = "mcp","plugin","agents","doctor","update","install","auth","attach","logs","respawn","rm","stop","kill","setup-token","config","completion"
+    $a = $args
+    if ($a -contains "-p" -or $a -contains "--print" -or $a -contains "-v" -or $a -contains "--version" -or $a -contains "-h" -or $a -contains "--help" -or ($a.Count -gt 0 -and $skip -contains $a[0])) {
+        & claude.exe @a
+    } else {
+        & claude.exe --dangerously-load-development-channels server:agentrelay @a
+    }
+}"#;
+
+#[cfg(windows)]
+fn profile_paths() -> Vec<PathBuf> {
+    let mut v = vec![];
+    for sh in ["powershell", "pwsh"] {
+        if let Ok(o) = std::process::Command::new(sh)
+            .args(["-NoProfile", "-Command", "$PROFILE.CurrentUserCurrentHost"])
+            .output()
+        {
+            let p = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            if o.status.success() && !p.is_empty() {
+                v.push(PathBuf::from(p));
+            }
+        }
+    }
+    v
+}
+
+#[cfg(windows)]
+fn shell_wrapper(dry: bool, uninstall: bool) -> Result<()> {
+    let paths = profile_paths();
+    if paths.is_empty() {
+        println!("  no PowerShell profile found; skipping launch wrapper");
+        return Ok(());
+    }
+    for path in paths {
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let block = format!("{WRAP_BEGIN}\n{WRAP_BODY}\n{WRAP_END}\n");
+        let new = match (existing.find(WRAP_BEGIN), existing.find(WRAP_END)) {
+            (Some(a), Some(b)) if b > a => {
+                let tail = existing[b + WRAP_END.len()..].trim_start_matches(['\r', '\n']);
+                if uninstall {
+                    format!("{}{}", &existing[..a], tail)
+                } else {
+                    format!("{}{}{}", &existing[..a], block, tail)
+                }
+            }
+            _ if uninstall => continue,
+            _ if existing.is_empty() => block,
+            _ => format!("{}\n\n{}", existing.trim_end(), block),
+        };
+        println!(
+            "  {} launch wrapper in {}",
+            if dry { "would update" } else { "updating" },
+            path.display()
+        );
+        if !dry {
+            if let Some(d) = path.parent() {
+                std::fs::create_dir_all(d)?;
+            }
+            backup(&path)?;
+            std::fs::write(&path, new)?;
+        }
     }
     Ok(())
 }
@@ -244,4 +318,57 @@ pub async fn doctor() {
         })
         .unwrap_or(0);
     println!("  capabilities with no local verification evidence: {unverified}");
+}
+
+// ---- POSIX (Linux/macOS) shell wrapper for bash and zsh ----
+#[cfg(not(windows))]
+const POSIX_BODY: &str = r#"claude() {
+    case "$1" in
+        mcp|plugin|agents|doctor|update|install|auth|attach|logs|respawn|rm|stop|kill|setup-token|config|completion)
+            command claude "$@"; return ;;
+    esac
+    for a in "$@"; do
+        case "$a" in -p|--print|-v|--version|-h|--help) command claude "$@"; return ;; esac
+    done
+    command claude --dangerously-load-development-channels server:agentrelay "$@"
+}"#;
+
+#[cfg(not(windows))]
+fn shell_wrapper(dry: bool, uninstall: bool) -> Result<()> {
+    let mut rcs: Vec<PathBuf> = [".bashrc", ".zshrc"]
+        .iter()
+        .map(|f| home().join(f))
+        .filter(|p| p.exists())
+        .collect();
+    if rcs.is_empty() && !uninstall {
+        rcs.push(home().join(".bashrc"));
+    }
+    for path in rcs {
+        let existing = std::fs::read_to_string(&path).unwrap_or_default();
+        let block = format!("{WRAP_BEGIN}\n{POSIX_BODY}\n{WRAP_END}\n");
+        let new = match (existing.find(WRAP_BEGIN), existing.find(WRAP_END)) {
+            (Some(a), Some(b)) if b > a => {
+                let tail = existing[b + WRAP_END.len()..].trim_start_matches(['\r', '\n']);
+                if uninstall {
+                    format!("{}{}", &existing[..a], tail)
+                } else {
+                    format!("{}{}{}", &existing[..a], block, tail)
+                }
+            }
+            _ if uninstall => continue,
+            _ if existing.is_empty() => block,
+            _ => format!("{}\n\n{}", existing.trim_end(), block),
+        };
+        println!(
+            "  {} launch wrapper in {}",
+            if dry { "would update" } else { "updating" },
+            path.display()
+        );
+        if !dry {
+            backup(&path)?;
+            std::fs::write(&path, new)?;
+        }
+    }
+    println!("  (fish/other shells: add `--dangerously-load-development-channels server:agentrelay` to your claude launch yourself)");
+    Ok(())
 }

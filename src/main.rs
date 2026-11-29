@@ -1,6 +1,7 @@
 mod adapters;
 mod caps;
 mod daemon;
+mod discover;
 mod hub;
 mod mcp;
 mod setup;
@@ -80,6 +81,21 @@ enum Cmd {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
+    /// Autonomy: `auto` = agents hand work over with no human step (default); `ask` = tasks wait for `release`
+    Autonomy {
+        /// `inherit` (with --agent) removes that agent's override
+        #[arg(value_parser = ["auto", "ask", "inherit"])]
+        mode: String,
+        /// Apply to one agent only (default: all agents)
+        #[arg(long)]
+        agent: Option<String>,
+    },
+    /// List tasks and messages waiting for your approval (autonomy = ask)
+    Pending,
+    /// Approve a waiting task or message (id from `pending`) so it is delivered
+    Release { id: String },
+    /// Reject (cancel) a waiting task
+    Reject { id: String },
     /// Diagnostics
     Doctor,
     /// Show recent daemon events
@@ -141,6 +157,9 @@ struct SetupArgs {
     file: Option<String>,
     #[arg(long, default_value = "claude")]
     provider: String,
+    /// auto: agents hand work over with no prompts (writes Codex tool auto-approve); ask: native prompts stay
+    #[arg(long, default_value = "auto", value_parser = ["auto", "ask"])]
+    autonomy: String,
 }
 
 #[derive(Subcommand)]
@@ -290,13 +309,14 @@ async fn main() -> anyhow::Result<()> {
             })
             .await?;
         }
-        Cmd::Setup(a) => setup::run(
+        Cmd::Setup(a) => setup::run_with_autonomy(
             &a.target,
             a.dry_run,
             a.uninstall,
             a.file.as_deref(),
             &a.provider,
             !a.no_wrapper,
+            &a.autonomy,
         )?,
         Cmd::Agents { action } => match action {
             AgentsCmd::List {
@@ -369,6 +389,29 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             println!("ok");
         }
+        Cmd::Autonomy { mode, agent } => {
+            if mode == "inherit" && agent.is_none() {
+                anyhow::bail!("`inherit` needs --agent <alias>");
+            }
+            let mode = if mode == "inherit" { String::new() } else { mode };
+            rpc(
+                "control",
+                json!({"action": "set_autonomy", "mode": mode, "alias": agent.unwrap_or_default()}),
+            )
+            .await?;
+            println!("ok");
+        }
+        Cmd::Pending => {
+            let h = rpc("control", json!({"action": "held"})).await?;
+            let none = |k: &str| h[k].as_array().map_or(true, |a| a.is_empty());
+            if none("tasks") && none("messages") {
+                println!("nothing is waiting for approval");
+            } else {
+                out(&h);
+            }
+        }
+        Cmd::Release { id } => out(&rpc("control", json!({"action": "release", "invocation_id": id})).await?),
+        Cmd::Reject { id } => out(&rpc("control", json!({"action": "reject", "invocation_id": id})).await?),
         Cmd::Doctor => setup::doctor().await,
         Cmd::Logs => out(&rpc("status", json!({})).await?["recent_events"]),
         Cmd::Prune { days } => {

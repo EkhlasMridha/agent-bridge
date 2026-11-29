@@ -23,6 +23,8 @@ impl Mcp {
             .args(["mcp", "serve", "--provider", "claude"])
             .args(extra)
             .env("AGENTBRIDGE_HOME", home)
+            .env("CODEX_HOME", home)
+            .env("AGENTBRIDGE_CODEX_BIN", "agentbridge-test-no-such-codex")
             .env("AGENTBRIDGE_ALIAS", alias)
             .env("AGENTBRIDGE_PROJECT", project)
             .stdin(Stdio::piped())
@@ -108,15 +110,26 @@ fn cli(home: &str, args: &[&str]) -> String {
     let o = Command::new(bin())
         .args(args)
         .env("AGENTBRIDGE_HOME", home)
+        .env("CODEX_HOME", home)
+        .env("AGENTBRIDGE_CODEX_BIN", "agentbridge-test-no-such-codex")
         .output()
         .unwrap();
     String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr)
+}
+
+/// Stops the test's private daemon when the test ends, so it never outlives the run or locks the exe.
+struct StopDaemon(String);
+impl Drop for StopDaemon {
+    fn drop(&mut self) {
+        let _ = cli(&self.0, &["daemon", "stop"]);
+    }
 }
 
 #[test]
 fn relay_flows() {
     let dir = std::env::temp_dir().join(format!("agentbridge-test-{}", std::process::id()));
     let home = dir.to_str().unwrap().to_string();
+    let _stop = StopDaemon(home.clone());
     let _ = std::fs::remove_dir_all(&dir);
 
     let mut a = Mcp::start(&home, "claude:engineer", "proj", &[]); // starts the daemon
@@ -314,12 +327,14 @@ fn zero_config_identity() {
     let sub = repo.join("src");
     std::fs::create_dir_all(&sub).unwrap();
     let home = base.join("home").to_str().unwrap().to_string();
+    let _stop = StopDaemon(home.clone());
 
     let spawn = |cwd: &std::path::Path| -> Mcp {
         let mut child = Command::new(bin())
             .args(["mcp", "serve", "--provider", "claude"])
             .current_dir(cwd)
             .env("AGENTBRIDGE_HOME", &home)
+            .env("CODEX_HOME", &home)
             .env_remove("AGENTBRIDGE_ALIAS")
             .env_remove("AGENTBRIDGE_PROJECT")
             .stdin(Stdio::piped())
@@ -377,4 +392,124 @@ fn zero_config_identity() {
         let _ = m.child.kill();
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn autonomy_ask_holds_until_released() {
+    let dir = std::env::temp_dir().join(format!("agentbridge-ask-{}", std::process::id()));
+    let home = dir.to_str().unwrap().to_string();
+    let _stop = StopDaemon(home.clone());
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut a = Mcp::start(&home, "claude:engineer", "proj", &[]);
+    let mut b = Mcp::start(&home, "claude:reviewer", "proj", &[]);
+
+    // default is auto: delivered with no human step
+    let (_, r0) = a.tool(
+        "relay_invoke_agent",
+        json!({"recipient": "claude:reviewer", "instruction": "auto one"}),
+    );
+    assert_eq!(r0["awaiting_approval"], false, "{r0}");
+    b.wait_note("task");
+    let id0 = r0["invocation_id"].as_str().unwrap();
+    b.tool("relay_report_progress", json!({"invocation_id": id0}));
+    let (e, _) = b.tool(
+        "relay_complete_task",
+        json!({"invocation_id": id0, "summary": "ok"}),
+    );
+    assert!(!e);
+
+    // ask mode: the task is held, the recipient is not woken, and the inbox hides it
+    assert!(cli(&home, &["autonomy", "ask"]).contains("ok"));
+    let (_, r1) = a.tool(
+        "relay_invoke_agent",
+        json!({"recipient": "claude:reviewer", "instruction": "needs approval"}),
+    );
+    assert_eq!(r1["status"], "queued", "{r1}");
+    assert_eq!(r1["awaiting_approval"], true);
+    assert_eq!(r1["activation_status"], "awaiting_approval");
+    let id1 = r1["invocation_id"].as_str().unwrap().to_string();
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(b.notes.iter().all(|n| n["params"]["meta"]["invocation_id"] != id1.as_str()));
+    let (_, inbox) = b.tool("relay_get_inbox", json!({}));
+    assert!(!inbox.to_string().contains(&id1), "held task leaked via inbox");
+    assert!(cli(&home, &["pending"]).contains(&id1));
+
+    // human releases it: now delivered
+    cli(&home, &["release", &id1]);
+    let note = b.wait_note("task");
+    assert_eq!(note["params"]["meta"]["invocation_id"], id1.as_str());
+}
+
+#[test]
+fn per_agent_override_beats_global() {
+    let dir = std::env::temp_dir().join(format!("agentbridge-ovr-{}", std::process::id()));
+    let home = dir.to_str().unwrap().to_string();
+    let _stop = StopDaemon(home.clone());
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut a = Mcp::start(&home, "claude:engineer", "proj", &[]);
+    let mut b = Mcp::start(&home, "claude:reviewer", "proj", &[]);
+    cli(&home, &["autonomy", "ask"]);
+    cli(&home, &["autonomy", "auto", "--agent", "claude:reviewer"]);
+    let (_, r) = a.tool(
+        "relay_invoke_agent",
+        json!({"recipient": "claude:reviewer", "instruction": "trusted peer"}),
+    );
+    assert_eq!(r["awaiting_approval"], false, "{r}");
+    b.wait_note("task");
+}
+
+#[test]
+fn codex_thread_messages_wake_hold_and_rate_limit() {
+    let dir = std::env::temp_dir().join(format!("agentbridge-wake-{}", std::process::id()));
+    let home = dir.to_str().unwrap().to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _stop = StopDaemon(home.clone());
+    // a fixture Codex thread; the test "codex" binary does not exist, so no real session is ever woken
+    std::fs::write(
+        dir.join("session_index.jsonl"),
+        "{\"id\":\"01aaaaaa-0000-7000-8000-000000000001\",\"thread_name\":\"helper bot\",\"updated_at\":\"2026-01-01T00:00:00Z\"}
+",
+    )
+    .unwrap();
+    let mut a = Mcp::start(&home, "claude:engineer", "proj", &[]);
+    let send = |a: &mut Mcp, m: &str| {
+        let (e, r) = a.tool(
+            "relay_send_message",
+            json!({"recipient": "codex:helper-bot", "message": m, "type": "reply"}),
+        );
+        assert!(!e, "{r}");
+        r
+    };
+
+    // auto: a wake is requested (and, because the fixture codex is missing, honestly fails)
+    let r = send(&mut a, "one");
+    assert_eq!(r["delivery"], "codex_queue_requested", "{r}");
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(cli(&home, &["logs"]).contains("message.wake_failed"));
+    let (_, inbox_msg) = a.tool("relay_get_conversation", json!({"conversation_id": r["conversation_id"]}));
+    assert_eq!(inbox_msg["messages"][0]["delivered"], false, "failed wake must not claim delivery");
+
+    // per-minute wake budget: later messages stay in the inbox instead of waking again
+    let mut last = json!(null);
+    for i in 0..7 {
+        last = send(&mut a, &format!("burst {i}"));
+    }
+    assert_eq!(last["delivery"], "queued_in_inbox", "{last}");
+
+    // ask: held until the human releases it
+    cli(&home, &["autonomy", "ask", "--agent", "codex:helper-bot"]);
+    let held = send(&mut a, "needs a human nod");
+    assert_eq!(held["delivery"], "awaiting_approval", "{held}");
+    let id = held["message_id"].as_str().unwrap().to_string();
+    assert!(cli(&home, &["pending"]).contains(&id));
+    let out = cli(&home, &["release", &id]);
+    assert!(out.contains("queued_in_inbox") || out.contains("codex_queue_requested"), "{out}");
+    assert!(cli(&home, &["pending"]).contains("nothing is waiting"));
+
+    // the per-agent off switch beats everything
+    cli(&home, &["autonomy", "inherit", "--agent", "codex:helper-bot"]);
+    cli(&home, &["activation", "codex:helper-bot", "off"]);
+    let off = send(&mut a, "no wake please");
+    assert_eq!(off["delivery"], "queued_in_inbox", "{off}");
 }

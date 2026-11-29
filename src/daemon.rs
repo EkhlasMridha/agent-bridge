@@ -195,6 +195,20 @@ fn handle(
         }
         "ack_delivery" => {
             need_agent()?;
+            // only the invocation's own recipient (its channel gateway) may acknowledge delivery
+            let owner = hub
+                .db
+                .lock()
+                .unwrap()
+                .get_inv(&sv("invocation_id"))
+                .map(|i| i["recipient"].as_str().unwrap_or("").to_string());
+            if owner.as_deref().is_some_and(|r| r != who) {
+                return Err(RErr {
+                    code: "FORBIDDEN",
+                    msg: "only the recipient may acknowledge delivery".into(),
+                    extra: Value::Null,
+                });
+            }
             hub.ack_delivery(
                 &sv("invocation_id"),
                 p["ok"].as_bool().unwrap_or(true),

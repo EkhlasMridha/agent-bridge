@@ -23,5 +23,9 @@ NOTES:
       agentbridge tasks list
     then record the result with `agentbridge capabilities record ...`. Codex currently receives work via inbox only.
   - Local only: loopback + token file; no telemetry. Provider traffic still goes to their cloud services.
+  - Setup defaults to automatic approval for the listed AgentBridge relay tools only. Use
+    install.ps1 -Autonomy ask to keep native prompts. Existing user tool policies are preserved.
+  - Upgrading checks for active MCP gateways before stopping the daemon. If prompted,
+    close the Claude/Codex sessions using AgentBridge and retry the installer.
 
 COMMANDS: agentbridge doctor | agents list | tasks list | pause | resume | emergency-stop | capabilities list

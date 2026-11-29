@@ -60,11 +60,11 @@ pub fn tools() -> Vec<Value> {
         tool("relay_reply", "Reply to a message or invocation; recipient is resolved automatically.",
             json!({"message": prop("string", ""), "reply_to": prop("string", "message id"), "invocation_id": prop("string", "")}), &["message"]),
         tool("relay_report_progress", "Report progress on an invocation you received. Call once when you start (confirms execution).",
-            json!({"invocation_id": prop("string", ""), "task_id": prop("string", ""), "percent": prop("number", ""),
+            json!({"invocation_id": prop("string", ""), "report_key": prop("string", "secret from the task envelope"), "task_id": prop("string", ""), "percent": prop("number", ""),
                    "status": prop("string", ""), "summary": prop("string", ""), "blockers": {"type": "array", "items": {"type": "string"}}}),
             &["invocation_id"]),
         tool("relay_complete_task", "Submit the completion report; the result is delivered to the originator automatically.",
-            json!({"invocation_id": prop("string", ""), "task_id": prop("string", ""), "summary": prop("string", ""),
+            json!({"invocation_id": prop("string", ""), "report_key": prop("string", "secret from the task envelope"), "task_id": prop("string", ""), "summary": prop("string", ""),
                    "result": {}, "modified_files": {"type": "array", "items": {"type": "string"}}, "test_results": {},
                    "artifacts": {"type": "array", "items": {"type": "string"}}, "remaining_issues": {"type": "array", "items": {"type": "string"}},
                    "failed": prop("boolean", "mark the task failed instead of completed")}),
@@ -307,7 +307,7 @@ async fn call_tool(
         "relay_report_progress" => {
             c.call(
                 "progress",
-                pick(&["invocation_id", "percent", "summary", "blockers"]),
+                pick(&["invocation_id", "report_key", "percent", "summary", "blockers"]),
             )
             .await
         }

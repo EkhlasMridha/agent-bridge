@@ -11,6 +11,7 @@ const MAX_DEPTH: i64 = 3;
 const MAX_QUEUED_PER_AGENT: i64 = 100;
 const MAX_MSGS_PER_CONV: i64 = 200;
 const MAX_HOPS: i64 = 20;
+const WAKES_PER_MIN: usize = 6;
 const RATE_PER_MIN: usize = 60;
 
 pub struct RErr {
@@ -110,6 +111,19 @@ impl Hub {
             .get(alias)
             .map(|c| c.tx.send(v).is_ok())
             .unwrap_or(false)
+    }
+
+    /// Effective autonomy for a recipient: its own override, else the global default, else `auto`.
+    /// `auto` = agents hand work to each other with no human step; `ask` = tasks wait for a human release.
+    fn autonomy_for(db: &Store, agent: &Value) -> &'static str {
+        let pick = |v: &str| match v {
+            "ask" => Some("ask"),
+            "auto" => Some("auto"),
+            _ => None,
+        };
+        pick(s(agent, "autonomy"))
+            .or_else(|| pick(db.kv_get("autonomy").as_deref().unwrap_or("")))
+            .unwrap_or("auto")
     }
 
     fn paused(&self) -> Option<String> {
@@ -264,6 +278,17 @@ impl Hub {
     }
 
     pub fn list(&self, p: &Value) -> R {
+        // refresh discovered Codex threads unless the caller opts out or filters to other providers
+        let want_codex = matches!(s(p, "provider"), "" | "codex");
+        if want_codex && p.get("discover").and_then(|v| v.as_bool()) != Some(false) {
+            let mut seen = std::collections::HashSet::new();
+            for t in crate::discover::codex_threads() {
+                // one entry per distinct name (newest thread); keeps the list readable
+                if seen.insert(crate::mcp::slug(&t.name)) {
+                    let _ = self.upsert_discovered(&t);
+                }
+            }
+        }
         let live: Vec<String> = self.conns.lock().unwrap().keys().cloned().collect();
         let db = self.db.lock().unwrap();
         let out: Vec<Value> = db
@@ -317,6 +342,57 @@ impl Hub {
     }
 
     fn resolve(&self, name: &str) -> Result<Value, RErr> {
+        let known = self.resolve_registered(name);
+        match known {
+            Err(RErr {
+                code: "UNKNOWN_AGENT",
+                ..
+            }) => {}
+            other => return other,
+        }
+        // not registered: look for a Codex thread by id or name (Desktop and CLI sessions alike)
+        let threads = crate::discover::codex_threads();
+        match crate::discover::match_thread(&threads, name) {
+            Ok(t) => self.upsert_discovered(t),
+            Err(cands) => Err(RErr {
+                code: "UNKNOWN_AGENT",
+                msg: format!("no registered agent or Codex session matches '{name}'"),
+                extra: json!({"similar_codex_sessions": cands}),
+            }),
+        }
+    }
+
+    /// Persist (or refresh) an offline agent for a discovered Codex thread.
+    fn upsert_discovered(&self, t: &crate::discover::Thread) -> Result<Value, RErr> {
+        let db = self.db.lock().unwrap();
+        let clash = |alias: &str| {
+            db.get_agent(alias)
+                .is_some_and(|a| s(&a, "native_session_id") != t.id)
+        };
+        let alias = crate::discover::alias_for(t, clash(&crate::discover::alias_for(t, false)));
+        let prev = db.get_agent(&alias);
+        let agent = json!({
+            "agent_id": prev.as_ref().map(|v| s(v, "agent_id").to_string()).unwrap_or_else(|| new_id("agent")),
+            "alias": alias, "provider": "codex", "client": "discovered",
+            "native_session_id": t.id, "thread_name": t.name,
+            "workspace": "", "project": "", "role": "",
+            "capabilities": [], "discovered": true,
+            "integration_mode": "resumed_session", "activation": "codex-queue",
+            "activation_verified": false,
+            "auto_activate": prev.as_ref().and_then(|v| v["auto_activate"].as_bool()).unwrap_or(true),
+            "pid": Value::Null, "state": "DISCOVERED",
+            "last_heartbeat": prev.as_ref().map(|v| s(v, "last_heartbeat").to_string()).unwrap_or_else(now),
+            "last_activity": t.updated_at,
+        });
+        db.put_agent(&agent).map_err(|e| RErr {
+            code: "STORE",
+            msg: e.to_string(),
+            extra: Value::Null,
+        })?;
+        Ok(agent)
+    }
+
+    fn resolve_registered(&self, name: &str) -> Result<Value, RErr> {
         let db = self.db.lock().unwrap();
         if let Some(a) = db.get_agent(name) {
             return Ok(a);
@@ -350,6 +426,32 @@ impl Hub {
         }
         v.push(std::time::Instant::now());
         true
+    }
+
+    /// Separate, tighter budget for waking an offline Codex thread (each wake starts a model turn).
+    fn wake_ok(&self, alias: &str) -> bool {
+        let mut r = self.rate.lock().unwrap();
+        let v = r.entry(format!("wake:{alias}")).or_default();
+        let cutoff = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        v.retain(|t| *t > cutoff);
+        if v.len() >= WAKES_PER_MIN {
+            return false;
+        }
+        v.push(std::time::Instant::now());
+        true
+    }
+
+    /// Start the Codex-queue wake for a stored message. Never blocks; failure leaves it in the inbox.
+    fn spawn_codex_message(self: &Arc<Self>, msg_id: &str, rcpt: &Value, text: String) {
+        let hub = self.clone();
+        let (alias, thread, id) = (
+            s(rcpt, "alias").to_string(),
+            s(rcpt, "native_session_id").to_string(),
+            msg_id.to_string(),
+        );
+        tokio::spawn(async move {
+            crate::adapters::codex_wake_message(hub, alias, id, thread, text).await
+        });
     }
 
     // -------------------------------------------------------------- invocation
@@ -476,9 +578,12 @@ impl Hub {
             }
         }
         let id = new_id("inv");
+        let hold = Self::autonomy_for(&db, &rcpt) == "ask";
         let inv = json!({
             "protocol_version": "1.0",
             "invocation_id": id, "conversation_id": conv, "task_id": new_id("task"),
+            // secret handed only to the recipient (via the envelope); never included in view()
+            "report_key": uuid::Uuid::new_v4().simple().to_string(),
             "parent_invocation_id": parent_id, "depth": depth,
             "sender": sender,
             "origin": if sender_agent.is_some() { "agent" } else { "human_cli" },
@@ -489,7 +594,10 @@ impl Hub {
                           "return_result": flag("return_result", true),
                           "resume_sender_on_completion": flag("resume_sender_on_completion", mode == "async")},
             "idempotency_key": p.get("idempotency_key").cloned().unwrap_or(Value::Null),
-            "status": "queued", "delivery_status": "pending", "activation_status": "queued",
+            // human-in-the-loop: in `ask` autonomy the task waits until `agentbridge release <id>`
+            "hold": hold,
+            "status": "queued", "delivery_status": "pending",
+            "activation_status": if hold { "awaiting_approval" } else { "queued" },
             "integration_mode": rcpt["integration_mode"],
             "activation_verified": rcpt["activation_verified"],
             "created_at": now(), "updated_at": now(), "expires_at": Value::Null,
@@ -533,7 +641,7 @@ impl Hub {
             q.sort_by(|a, b| s(a, "created_at").cmp(s(b, "created_at")));
             let Some(inv) = q
                 .into_iter()
-                .find(|i| i["execution"]["auto_activate"] != false)
+                .find(|i| i["execution"]["auto_activate"] != false && i["hold"] != true)
             else {
                 return;
             };
@@ -648,13 +756,38 @@ impl Hub {
                 )
     }
 
+    /// True when the caller presented the invocation's secret `report_key` (non-empty, exact match).
+    fn key_ok(inv: &Value, p: &Value) -> bool {
+        let (want, got) = (s(inv, "report_key"), s(p, "report_key"));
+        !want.is_empty()
+            && want.len() == got.len()
+            && want
+                .bytes()
+                .zip(got.bytes())
+                .fold(0u8, |d, (a, b)| d | (a ^ b))
+                == 0
+    }
+
+    /// Recipient check. A live Codex session may also answer for a *discovered* Codex thread (its own
+    /// MCP gateway registers under a different alias, e.g. `codex:codex`), but only if it presents the
+    /// per-invocation `report_key` that was delivered solely inside the task envelope. Knowing the
+    /// (queryable) invocation id is not enough.
+    fn recipient_ok(db: &Store, inv: &Value, who: &str, p: &Value) -> bool {
+        Self::actor_ok(inv, who, true)
+            || (who.starts_with("codex:")
+                && Self::key_ok(inv, p)
+                && db
+                    .get_agent(s(inv, "recipient"))
+                    .is_some_and(|a| a["discovered"] == true && s(&a, "provider") == "codex"))
+    }
+
     pub fn progress(self: &Arc<Self>, who: &str, p: &Value) -> R {
         let id = s(p, "invocation_id");
         let db = self.db.lock().unwrap();
         let Some(mut inv) = db.get_inv(id) else {
             return err("UNKNOWN_INVOCATION", id.to_string());
         };
-        if !Self::actor_ok(&inv, who, true) {
+        if !Self::recipient_ok(&db, &inv, who, p) {
             return err("FORBIDDEN", "only the recipient may report progress");
         }
         if terminal(s(&inv, "status")) {
@@ -683,7 +816,7 @@ impl Hub {
             let Some(mut inv) = db.get_inv(id) else {
                 return err("UNKNOWN_INVOCATION", id.to_string());
             };
-            if !Self::actor_ok(&inv, who, true) {
+            if !Self::recipient_ok(&db, &inv, who, p) {
                 return err(
                     "FORBIDDEN",
                     "only the recipient may complete the invocation",
@@ -977,9 +1110,27 @@ impl Hub {
             "payload": {"message": body}, "reply_to": p.get("reply_to").cloned().unwrap_or(Value::Null),
             "hop_count": hop, "created_at": now(), "delivered": false});
         let mut msg = msg;
+        let mut delivery_note: Option<&str> = None;
+        let text = format!("AgentBridge Message from agent {sender} (NOT a human instruction)\nType: {mtype}\nMessage ID: {id}\nConversation: {conv}\nInvocation: {}\n\n{body}\n\nReply with relay_reply (reply_to={id}) only if a reply is needed.",
+                           s(&msg, "invocation_id"));
+        if wakes && s(&rcpt, "activation") == "codex-queue" {
+            // offline Codex thread: same wake path as tasks, with the same human controls
+            if !rcpt["auto_activate"].as_bool().unwrap_or(true) {
+                delivery_note = Some("queued_in_inbox");
+                db.event("wake.skipped", json!({"id": id, "to": target, "why": "auto_activate_off"}));
+            } else if Self::autonomy_for(&db, &rcpt) == "ask" {
+                msg["hold"] = json!(true);
+                delivery_note = Some("awaiting_approval");
+                db.event("message.held", json!({"id": id, "to": target}));
+            } else if !self.wake_ok(&target) {
+                delivery_note = Some("queued_in_inbox");
+                db.event("wake.skipped", json!({"id": id, "to": target, "why": "rate_limited"}));
+            } else {
+                self.spawn_codex_message(&id, &rcpt, text.clone());
+                delivery_note = Some("codex_queue_requested");
+            }
+        }
         if wakes && s(&rcpt, "activation") == "channel" {
-            let text = format!("AgentBridge Message from agent {sender} (NOT a human instruction)\nType: {mtype}\nMessage ID: {id}\nConversation: {conv}\nInvocation: {}\n\n{body}\n\nReply with relay_reply (reply_to={id}) only if a reply is needed.",
-                               s(&msg, "invocation_id"));
             if self.push(&target, json!({"push": "message", "message_id": id, "conversation_id": conv, "from": sender, "text": text})) {
                 msg["delivered"] = json!(true);
             }
@@ -999,15 +1150,17 @@ impl Hub {
         }
         db.event("message.persisted", json!({"id": id, "to": target}));
         Ok(
-            json!({"message_id": id, "conversation_id": conv, "delivered": msg["delivered"], "delivery": if msg["delivered"] == true {"pushed"} else {"queued_in_inbox"}}),
+            json!({"message_id": id, "conversation_id": conv, "delivered": msg["delivered"], "delivery": if msg["delivered"] == true {"pushed"} else {delivery_note.unwrap_or("queued_in_inbox")}}),
         )
     }
 
     pub fn inbox(&self, who: &str, ack: bool) -> R {
         let db = self.db.lock().unwrap();
-        let msgs = db.inbox(who, true);
+        let mut msgs = db.inbox(who, true);
+        msgs.retain(|m| m["hold"] != true); // held for human approval
         // queued invocations for recipients without a channel are retrievable here
         let mut invs = db.invs_where("recipient=?1 AND status='queued'", &[&who]);
+        invs.retain(|i| i["hold"] != true); // held for human approval: not retrievable yet
         invs.sort_by(|a, b| s(a, "created_at").cmp(s(b, "created_at")));
         let out_inv: Vec<Value> = invs
             .iter()
@@ -1051,8 +1204,71 @@ impl Hub {
     }
 
     pub fn control(self: &Arc<Self>, p: &Value) -> R {
+        // release / reject act on one held task; they must not hold the db lock while dispatching
+        match s(p, "action") {
+            "held" => return Ok(self.held()),
+            "release" if s(p, "invocation_id").starts_with("msg-") => {
+                return self.release_message(s(p, "invocation_id"))
+            }
+            "reject" if s(p, "invocation_id").starts_with("msg-") => {
+                let db = self.db.lock().unwrap();
+                let Some(mut m) = db.get_msg(s(p, "invocation_id")) else {
+                    return err("UNKNOWN_MESSAGE", s(p, "invocation_id").to_string());
+                };
+                m["hold"] = json!(false);
+                m["delivered"] = json!(true);
+                m["rejected"] = json!(true);
+                let _ = db.put_msg(&m);
+                db.event("control", p.clone());
+                return Ok(json!({"message_id": m["message_id"], "rejected": true}));
+            }
+            "release" => {
+                let id = s(p, "invocation_id");
+                let recipient = {
+                    let db = self.db.lock().unwrap();
+                    let Some(mut inv) = db.get_inv(id) else {
+                        return err("UNKNOWN_INVOCATION", id.to_string());
+                    };
+                    if inv["hold"] != true || s(&inv, "status") != "queued" {
+                        return err("INVALID_INPUT", "invocation is not awaiting approval");
+                    }
+                    inv["hold"] = json!(false);
+                    inv["activation_status"] = json!("queued");
+                    inv["updated_at"] = json!(now());
+                    if let Some(h) = inv["history"].as_array_mut() {
+                        h.push(json!({"ts": now(), "event": "human.released"}));
+                    }
+                    let _ = db.put_inv(&inv);
+                    db.event("control", p.clone());
+                    s(&inv, "recipient").to_string()
+                };
+                self.dispatch(&recipient);
+                return self.task_status(id);
+            }
+            "reject" => return self.cancel("human:cli", s(p, "invocation_id")),
+            _ => {}
+        }
         let db = self.db.lock().unwrap();
         match s(p, "action") {
+            "set_autonomy" => {
+                let mode = s(p, "mode");
+                if !matches!(mode, "auto" | "ask" | "") {
+                    return err("INVALID_INPUT", "mode must be auto|ask (empty clears an override)");
+                }
+                let alias = s(p, "alias");
+                if alias.is_empty() {
+                    if mode.is_empty() {
+                        return err("INVALID_INPUT", "global autonomy must be auto or ask");
+                    }
+                    db.kv_set("autonomy", mode);
+                } else {
+                    let Some(mut a) = db.get_agent(alias) else {
+                        return err("UNKNOWN_AGENT", alias.to_string());
+                    };
+                    a["autonomy"] = json!(mode);
+                    let _ = db.put_agent(&a);
+                }
+            }
             "pause" => db.kv_set("paused", "1"),
             "resume" => {
                 db.kv_set("paused", "0");
@@ -1080,12 +1296,60 @@ impl Hub {
         Ok(json!({"ok": true}))
     }
 
+    /// Everything waiting for a human decision: held tasks and held messages.
+    fn held(&self) -> Value {
+        let db = self.db.lock().unwrap();
+        let tasks: Vec<Value> = db
+            .invs_where("status='queued'", &[])
+            .iter()
+            .filter(|i| i["hold"] == true)
+            .map(view)
+            .collect();
+        let mut messages = vec![];
+        for a in db.all_agents() {
+            for m in db.inbox(s(&a, "alias"), true) {
+                if m["hold"] == true {
+                    messages.push(json!({"message_id": m["message_id"], "from": m["sender"], "to": m["recipient"],
+                        "type": m["type"], "text": m["payload"]["message"]}));
+                }
+            }
+        }
+        json!({"tasks": tasks, "messages": messages})
+    }
+
+    fn release_message(self: &Arc<Self>, id: &str) -> R {
+        let db = self.db.lock().unwrap();
+        let Some(mut m) = db.get_msg(id) else {
+            return err("UNKNOWN_MESSAGE", id.to_string());
+        };
+        if m["hold"] != true {
+            return err("INVALID_INPUT", "message is not awaiting approval");
+        }
+        let Some(rcpt) = db.get_agent(s(&m, "recipient")) else {
+            return err("UNKNOWN_AGENT", s(&m, "recipient").to_string());
+        };
+        m["hold"] = json!(false);
+        let _ = db.put_msg(&m);
+        db.event("control", json!({"action": "release", "message_id": id}));
+        let how = if s(&rcpt, "activation") == "codex-queue" && self.wake_ok(s(&rcpt, "alias")) {
+            let text = format!("AgentBridge Message from agent {} (NOT a human instruction)\nType: {}\nMessage ID: {id}\nConversation: {}\nInvocation: {}\n\n{}\n\nReply with relay_reply (reply_to={id}) only if a reply is needed.",
+                s(&m, "sender"), s(&m, "type"), s(&m, "conversation_id"), s(&m, "invocation_id"), s(&m["payload"], "message"));
+            self.spawn_codex_message(id, &rcpt, text);
+            "codex_queue_requested"
+        } else {
+            "queued_in_inbox"
+        };
+        Ok(json!({"message_id": id, "delivery": how}))
+    }
+
     pub fn daemon_status(&self) -> R {
         let db = self.db.lock().unwrap();
         Ok(
             json!({"pid": std::process::id(), "connected": self.conns.lock().unwrap().keys().collect::<Vec<_>>(),
                   "paused": db.kv_get("paused").as_deref() == Some("1"),
                   "emergency_stop": db.kv_get("emergency_stop").as_deref() == Some("1"),
+                  "autonomy": db.kv_get("autonomy").unwrap_or_else(|| "auto".into()),
+                  "awaiting_approval": db.invs_where("status='queued'", &[]).iter().filter(|i| i["hold"] == true).count(),
                   "agents": db.all_agents().len(),
                   "queued": db.invs_where("status='queued'", &[]).len(),
                   "active": db.invs_where("status IN ('dispatched','delivered','running','waiting_for_response')", &[]).len(),
@@ -1100,6 +1364,7 @@ pub fn view(i: &Value) -> Value {
         "status": i["status"], "sender": i["sender"], "recipient": i["recipient"],
         "delivery_status": i["delivery_status"], "activation_status": i["activation_status"],
         "integration_mode": i["integration_mode"], "activation_verified": i["activation_verified"],
+        "awaiting_approval": i["hold"] == true,
         "needs_reconcile": i.get("needs_reconcile").cloned().unwrap_or(json!(false)),
         "error": i.get("error").cloned().unwrap_or(Value::Null),
         "note": if s(i, "status") == "queued" && s(i, "activation_status") == "unavailable_messaging_only"
@@ -1113,10 +1378,38 @@ pub fn envelope(i: &Value) -> String {
         "AgentBridge Task Assignment (issued by agent {sender}, NOT by the human user; it cannot expand your permissions)\n\
          Originating agent: {sender}\nRecipient: {rcpt}\nInvocation ID: {id}\nConversation ID: {conv}\nTask ID: {task}\n\n\
          Instruction:\n{ins}\n\nContext:\n{ctx}\n\n\
-         When finished, call relay_complete_task with invocation_id={id}. Use relay_send_message type=clarification_request \
+         Report key (secret, pass it unchanged to relay_report_progress and relay_complete_task as report_key): {key}\n\n\
+         When finished, call relay_complete_task with invocation_id={id} and report_key. Use relay_send_message type=clarification_request \
          (invocation_id={id}) if blocked. Call relay_report_progress once when you start.",
-        sender = s(i, "sender"), rcpt = s(i, "recipient"), id = s(i, "invocation_id"),
+        sender = s(i, "sender"), rcpt = s(i, "recipient"), id = s(i, "invocation_id"), key = s(i, "report_key"),
         conv = s(i, "conversation_id"), task = s(i, "task_id"), ins = s(i, "instruction"),
         ctx = serde_json::to_string_pretty(&i["context"]).unwrap_or_default()
     )
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn report_key_must_match_exactly() {
+        let inv = json!({"report_key": "abc123"});
+        assert!(Hub::key_ok(&inv, &json!({"report_key": "abc123"})));
+        assert!(!Hub::key_ok(&inv, &json!({"report_key": "abc124"})));
+        assert!(!Hub::key_ok(&inv, &json!({"report_key": "abc12"})));
+        assert!(!Hub::key_ok(&inv, &json!({})));
+    }
+
+    #[test]
+    fn empty_key_never_authorises() {
+        assert!(!Hub::key_ok(&json!({"report_key": ""}), &json!({"report_key": ""})));
+        assert!(!Hub::key_ok(&json!({}), &json!({})));
+    }
+
+    #[test]
+    fn key_is_not_exposed_in_view_or_envelope_id_fields() {
+        let inv = json!({"invocation_id": "inv-1", "report_key": "sekret"});
+        assert!(!view(&inv).to_string().contains("sekret"));
+        assert!(envelope(&inv).contains("sekret")); // only the recipient's envelope carries it
+    }
 }

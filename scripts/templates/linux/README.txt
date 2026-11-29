@@ -9,7 +9,7 @@ INSTALL (per user, no root):
   Sessions that were already open before installing must be restarted; they cannot be hooked in live.
 
 WHAT IT CHANGES (all reversible with uninstall.sh):
-  - copies agentbridge to %LOCALAPPDATA%\Programs\AgentBridge and adds it to your user PATH
+  - copies agentbridge to ~/.local/share/agentbridge/bin (or --install-dir DIR) and adds it to your PATH
   - registers an "agentbridge" MCP server in Claude (user scope) and ~\.codex\config.toml (backup kept)
   - adds a marked `claude` shell function to ~/.bashrc and ~/.zshrc (bash/zsh only) (backup kept) that adds the
     --dangerously-load-development-channels server:agentbridge flag to interactive launches (use --no-wrapper to skip)
@@ -23,5 +23,9 @@ NOTES:
       agentbridge tasks list
     then record the result with `agentbridge capabilities record ...`. Codex currently receives work via inbox only.
   - Local only: loopback + token file; no telemetry. Provider traffic still goes to their cloud services.
+  - Setup defaults to automatic approval for the listed AgentBridge relay tools only. Use
+    ./install.sh --autonomy ask to keep native prompts. Existing user tool policies are preserved.
+  - Uninstall using the installed uninstall.sh, or ./uninstall.sh --install-dir DIR.
+    A location manifest ensures custom installs are removed without deleting unrelated files.
 
 COMMANDS: agentbridge doctor | agents list | tasks list | pause | resume | emergency-stop | capabilities list

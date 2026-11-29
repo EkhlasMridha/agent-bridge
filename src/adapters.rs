@@ -12,24 +12,21 @@ use std::time::Duration;
 
 const MAX_ARG: usize = 12_000;
 
-pub async fn codex_queue(
-    hub: Arc<Hub>,
-    alias: String,
-    inv_id: String,
-    thread: String,
-    text: String,
-) {
-    let outcome: Result<(), String> = if text.len() > MAX_ARG {
+/// Queue `text` onto a Codex thread. `Ok` only means "queued", never "running".
+async fn run_queue(thread: &str, text: &str) -> Result<(), String> {
+    if text.len() > MAX_ARG {
         Err(format!(
-            "instruction envelope is {} bytes; codex queue argument limit is {MAX_ARG}",
+            "message is {} bytes; codex queue argument limit is {MAX_ARG}",
             text.len()
         ))
     } else if thread.starts_with('-') {
         Err("refusing thread id that looks like a flag".into())
     } else {
         // argument vector, never a shell string: message content cannot inject commands
-        let mut cmd = tokio::process::Command::new("codex");
-        cmd.args(["queue", "--thread", &thread, "--message", &text, "--resume"])
+        // override for non-standard installs (and so tests never touch a real Codex)
+        let bin = std::env::var("AGENTBRIDGE_CODEX_BIN").unwrap_or_else(|_| "codex".into());
+        let mut cmd = tokio::process::Command::new(bin);
+        cmd.args(["queue", "--thread", thread, "--message", text, "--resume"])
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
         match tokio::time::timeout(Duration::from_secs(60), cmd.output()).await {
@@ -45,8 +42,17 @@ pub async fn codex_queue(
                     .collect::<String>()
             )),
         }
-    };
-    match outcome {
+    }
+}
+
+pub async fn codex_queue(
+    hub: Arc<Hub>,
+    alias: String,
+    inv_id: String,
+    thread: String,
+    text: String,
+) {
+    match run_queue(&thread, &text).await {
         Ok(()) => {
             let _ = hub.ack_delivery(&inv_id, true, "queued via codex queue", false);
         }
@@ -56,6 +62,39 @@ pub async fn codex_queue(
             hub.db.lock().unwrap().event(
                 "session.activation.failed",
                 json!({"id": inv_id, "error": e}),
+            );
+        }
+    }
+}
+
+/// Wake a Codex thread for a reply / clarification. On failure the message simply stays in the
+/// recipient's inbox (`delivered=false`), so nothing is lost and nothing is claimed as delivered.
+pub async fn codex_wake_message(
+    hub: Arc<Hub>,
+    alias: String,
+    msg_id: String,
+    thread: String,
+    text: String,
+) {
+    let outcome = run_queue(&thread, &text).await;
+    let db = hub.db.lock().unwrap();
+    match outcome {
+        Ok(()) => {
+            if let Some(mut m) = db.get_msg(&msg_id) {
+                m["delivered"] = json!(true);
+                m["delivery_via"] = json!("codex_queue");
+                let _ = db.put_msg(&m);
+            }
+            db.event(
+                "message.delivered",
+                json!({"id": msg_id, "to": alias, "how": "codex_queue"}),
+            );
+        }
+        Err(e) => {
+            tracing::warn!(%alias, %e, "codex message wake failed");
+            db.event(
+                "message.wake_failed",
+                json!({"id": msg_id, "to": alias, "error": e}),
             );
         }
     }

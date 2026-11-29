@@ -19,7 +19,7 @@ pub fn info_path() -> std::path::PathBuf {
 pub async fn run_daemon() -> Result<()> {
     if Client::connect().await.is_ok() {
         return Err(anyhow!(
-            "an AgentRelay daemon is already running for this user"
+            "an AgentBridge daemon is already running for this user"
         ));
     }
     let dir = data_dir();
@@ -41,7 +41,7 @@ pub async fn run_daemon() -> Result<()> {
         &info_path(),
         &json!({"port": port, "token": token, "pid": std::process::id()}).to_string(),
     )?;
-    tracing::info!(port, "agentrelay daemon listening on 127.0.0.1");
+    tracing::info!(port, "agentbridge daemon listening on 127.0.0.1");
     loop {
         tokio::select! {
             r = listener.accept() => {
@@ -369,7 +369,7 @@ pub async fn connect_or_start() -> Result<(Client, mpsc::UnboundedReceiver<Value
             return Ok(c);
         }
     }
-    Err(anyhow!("could not start or reach the AgentRelay daemon"))
+    Err(anyhow!("could not start or reach the AgentBridge daemon"))
 }
 
 /// Write a file readable only by the current user (0600 on unix, created that way to avoid a race).

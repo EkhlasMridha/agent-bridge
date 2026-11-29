@@ -7,7 +7,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 fn bin() -> &'static str {
-    env!("CARGO_BIN_EXE_agentrelay")
+    env!("CARGO_BIN_EXE_agentbridge")
 }
 
 struct Mcp {
@@ -22,9 +22,9 @@ impl Mcp {
         let mut child = Command::new(bin())
             .args(["mcp", "serve", "--provider", "claude"])
             .args(extra)
-            .env("AGENTRELAY_HOME", home)
-            .env("AGENTRELAY_ALIAS", alias)
-            .env("AGENTRELAY_PROJECT", project)
+            .env("AGENTBRIDGE_HOME", home)
+            .env("AGENTBRIDGE_ALIAS", alias)
+            .env("AGENTBRIDGE_PROJECT", project)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -107,7 +107,7 @@ impl Mcp {
 fn cli(home: &str, args: &[&str]) -> String {
     let o = Command::new(bin())
         .args(args)
-        .env("AGENTRELAY_HOME", home)
+        .env("AGENTBRIDGE_HOME", home)
         .output()
         .unwrap();
     String::from_utf8_lossy(&o.stdout).to_string() + &String::from_utf8_lossy(&o.stderr)
@@ -115,7 +115,7 @@ fn cli(home: &str, args: &[&str]) -> String {
 
 #[test]
 fn relay_flows() {
-    let dir = std::env::temp_dir().join(format!("agentrelay-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("agentbridge-test-{}", std::process::id()));
     let home = dir.to_str().unwrap().to_string();
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -307,7 +307,7 @@ fn relay_flows() {
 
 #[test]
 fn zero_config_identity() {
-    let base = std::env::temp_dir().join(format!("agentrelay-auto-{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("agentbridge-auto-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let repo = base.join("My Repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -319,9 +319,9 @@ fn zero_config_identity() {
         let mut child = Command::new(bin())
             .args(["mcp", "serve", "--provider", "claude"])
             .current_dir(cwd)
-            .env("AGENTRELAY_HOME", &home)
-            .env_remove("AGENTRELAY_ALIAS")
-            .env_remove("AGENTRELAY_PROJECT")
+            .env("AGENTBRIDGE_HOME", &home)
+            .env_remove("AGENTBRIDGE_ALIAS")
+            .env_remove("AGENTBRIDGE_PROJECT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

@@ -2,8 +2,8 @@
 use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 
-const BEGIN: &str = "<!-- BEGIN AGENTRELAY INTEGRATION -->";
-const END: &str = "<!-- END AGENTRELAY INTEGRATION -->";
+const BEGIN: &str = "<!-- BEGIN AGENTBRIDGE INTEGRATION -->";
+const END: &str = "<!-- END AGENTBRIDGE INTEGRATION -->";
 const CLAUDE_MD: &str = include_str!("../integrations/claude/CLAUDE.md");
 const AGENTS_MD: &str = include_str!("../integrations/codex/AGENTS.md");
 
@@ -58,26 +58,33 @@ pub fn run(
 }
 
 fn exe() -> String {
-    if let Ok(p) = std::env::var("AGENTRELAY_INSTALL_EXE") {
+    if let Ok(p) = std::env::var("AGENTBRIDGE_INSTALL_EXE") {
         return p; // lets the installer preview the final path
     }
     std::env::current_exe()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "agentrelay".into())
+        .unwrap_or_else(|_| "agentbridge".into())
 }
 
 fn setup_claude(dry: bool, uninstall: bool, wrapper: bool) -> Result<()> {
+    let present = version_of("claude") != "not found";
     println!("claude: {}", version_of("claude"));
+    if !present && !uninstall {
+        println!(
+            "  claude is not installed; skipping Claude setup (re-run setup after installing it)"
+        );
+        return Ok(());
+    }
     let args: Vec<String> = if uninstall {
         vec![
             "mcp".into(),
             "remove".into(),
             "--scope".into(),
             "user".into(),
-            "agentrelay".into(),
+            "agentbridge".into(),
         ]
     } else {
-        ["mcp", "add", "--scope", "user", "agentrelay", "--"]
+        ["mcp", "add", "--scope", "user", "agentbridge", "--"]
             .iter()
             .map(|s| s.to_string())
             .chain([
@@ -90,7 +97,7 @@ fn setup_claude(dry: bool, uninstall: bool, wrapper: bool) -> Result<()> {
             .collect()
     };
     println!("  $ claude {}", args.join(" "));
-    if !dry {
+    if !dry && present {
         let st = std::process::Command::new("claude").args(&args).status()?;
         println!("  exit: {st}");
     }
@@ -103,14 +110,14 @@ fn setup_claude(dry: bool, uninstall: bool, wrapper: bool) -> Result<()> {
         );
         println!("Sessions name themselves <provider>:<repo-folder> (-2, -3 for extra sessions in one repo).");
         println!("Accept Claude's development-channel dialog when shown (research preview; your org must allow channels).");
-        println!("Optional: agentrelay setup instructions --provider claude --file CLAUDE.md");
+        println!("Optional: agentbridge setup instructions --provider claude --file CLAUDE.md");
         println!("Automatic activation is UNTESTED until the acceptance test passes (docs/SETUP_GUIDE.md).");
     }
     Ok(())
 }
 
-const WRAP_BEGIN: &str = "# BEGIN AGENTRELAY";
-const WRAP_END: &str = "# END AGENTRELAY";
+const WRAP_BEGIN: &str = "# BEGIN AGENTBRIDGE";
+const WRAP_END: &str = "# END AGENTBRIDGE";
 #[cfg(windows)]
 const WRAP_BODY: &str = r#"function claude {
     $skip = "mcp","plugin","agents","doctor","update","install","auth","attach","logs","respawn","rm","stop","kill","setup-token","config","completion"
@@ -118,7 +125,7 @@ const WRAP_BODY: &str = r#"function claude {
     if ($a -contains "-p" -or $a -contains "--print" -or $a -contains "-v" -or $a -contains "--version" -or $a -contains "-h" -or $a -contains "--help" -or ($a.Count -gt 0 -and $skip -contains $a[0])) {
         & claude.exe @a
     } else {
-        & claude.exe --dangerously-load-development-channels server:agentrelay @a
+        & claude.exe --dangerously-load-development-channels server:agentbridge @a
     }
 }"#;
 
@@ -180,11 +187,17 @@ fn shell_wrapper(dry: bool, uninstall: bool) -> Result<()> {
 
 fn setup_codex(dry: bool, uninstall: bool) -> Result<()> {
     println!("codex: {}", version_of("codex"));
+    if version_of("codex") == "not found" && !uninstall {
+        println!(
+            "  codex is not installed; skipping Codex setup (re-run setup after installing it)"
+        );
+        return Ok(());
+    }
     let cfg = home().join(".codex").join("config.toml");
     let text = std::fs::read_to_string(&cfg).unwrap_or_default();
-    let has = text.contains("[mcp_servers.agentrelay]");
+    let has = text.contains("[mcp_servers.agentbridge]");
     let block = format!(
-        "\n[mcp_servers.agentrelay]\ncommand = '{}'\nargs = [\"mcp\", \"serve\", \"--provider\", \"codex\"]\nenv_vars = [\"AGENTRELAY_ALIAS\", \"AGENTRELAY_ROLE\", \"AGENTRELAY_PROJECT\", \"AGENTRELAY_SESSION_ID\", \"AGENTRELAY_ACTIVATION\"]\nstartup_timeout_sec = 30\n",
+        "\n[mcp_servers.agentbridge]\ncommand = '{}'\nargs = [\"mcp\", \"serve\", \"--provider\", \"codex\"]\nenv_vars = [\"AGENTBRIDGE_ALIAS\", \"AGENTBRIDGE_ROLE\", \"AGENTBRIDGE_PROJECT\", \"AGENTBRIDGE_SESSION_ID\", \"AGENTBRIDGE_ACTIVATION\"]\nstartup_timeout_sec = 30\n",
         exe());
     if uninstall {
         if !has {
@@ -197,7 +210,7 @@ fn setup_codex(dry: bool, uninstall: bool) -> Result<()> {
         for l in text.lines() {
             let t = l.trim();
             if t.starts_with('[') {
-                skipping = t.starts_with("[mcp_servers.agentrelay");
+                skipping = t.starts_with("[mcp_servers.agentbridge");
             }
             if !skipping {
                 out.push_str(l);
@@ -205,7 +218,7 @@ fn setup_codex(dry: bool, uninstall: bool) -> Result<()> {
             }
         }
         println!(
-            "  would remove [mcp_servers.agentrelay] from {}",
+            "  would remove [mcp_servers.agentbridge] from {}",
             cfg.display()
         );
         if !dry {
@@ -228,7 +241,7 @@ fn setup_codex(dry: bool, uninstall: bool) -> Result<()> {
     println!("\nNotes: Desktop cannot take a per-thread alias from the environment; have the agent call relay_register_agent.");
     println!("Codex activation: UNTESTED. `--activation codex-queue` uses the experimental `codex queue` subcommand.");
     println!(
-        "Merge instructions:  agentrelay setup instructions --provider codex --file AGENTS.md"
+        "Merge instructions:  agentbridge setup instructions --provider codex --file AGENTS.md"
     );
     Ok(())
 }
@@ -259,7 +272,7 @@ fn merge_section(path: &PathBuf, body: &str, dry: bool, uninstall: bool) -> Resu
             }
         }
         _ if uninstall => {
-            println!("no AgentRelay section in {}", path.display());
+            println!("no AgentBridge section in {}", path.display());
             return Ok(());
         }
         _ => {
@@ -283,7 +296,7 @@ fn merge_section(path: &PathBuf, body: &str, dry: bool, uninstall: bool) -> Resu
 }
 
 pub async fn doctor() {
-    println!("AgentRelay doctor");
+    println!("AgentBridge doctor");
     println!("  os:        {}", std::env::consts::OS);
     println!("  claude:    {}", version_of("claude"));
     println!("  codex:     {}", version_of("codex"));
@@ -302,10 +315,10 @@ pub async fn doctor() {
         .args(["mcp", "list"])
         .output()
         .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("agentrelay"))
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("agentbridge"))
         .unwrap_or(false);
     let cx = std::fs::read_to_string(home().join(".codex").join("config.toml"))
-        .map(|t| t.contains("[mcp_servers.agentrelay]"))
+        .map(|t| t.contains("[mcp_servers.agentbridge]"))
         .unwrap_or(false);
     println!("  claude MCP configured: {cl}");
     println!("  codex MCP configured:  {cx}");
@@ -330,7 +343,7 @@ const POSIX_BODY: &str = r#"claude() {
     for a in "$@"; do
         case "$a" in -p|--print|-v|--version|-h|--help) command claude "$@"; return ;; esac
     done
-    command claude --dangerously-load-development-channels server:agentrelay "$@"
+    command claude --dangerously-load-development-channels server:agentbridge "$@"
 }"#;
 
 #[cfg(not(windows))]
@@ -369,6 +382,6 @@ fn shell_wrapper(dry: bool, uninstall: bool) -> Result<()> {
             std::fs::write(&path, new)?;
         }
     }
-    println!("  (fish/other shells: add `--dangerously-load-development-channels server:agentrelay` to your claude launch yourself)");
+    println!("  (fish/other shells: add `--dangerously-load-development-channels server:agentbridge` to your claude launch yourself)");
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Capability registry. Documentation status and local verification status are separate fields.
 //! Nothing is hardcoded as VERIFIED: verification evidence is read from `capabilities.json`
-//! in the data directory, which is only written by `agentrelay capabilities record`.
+//! in the data directory, which is only written by `agentbridge capabilities record`.
 use crate::store::{data_dir, now};
 use serde_json::{json, Value};
 
@@ -13,9 +13,9 @@ const TABLE: &[(&str, &str, &str, &str)] = &[
     ("claude", "custom_channel_registration", "DOCUMENTED", "Custom channels are not on the allowlist; requires interactive `--dangerously-load-development-channels server:<name>`. Ignored with -p."),
     ("claude", "idle_live_session_activation", "UNKNOWN", "Docs say events arrive in the open session and Claude 'starts responding'; idle-turn start not locally demonstrated."),
     ("claude", "visible_conversation_update", "DOCUMENTED", "Docs: inbound channel event is shown in the terminal as a one-line summary."),
-    ("claude", "native_approval_preservation", "UNKNOWN", "Channel permission relay is opt-in; AgentRelay does not declare it."),
+    ("claude", "native_approval_preservation", "UNKNOWN", "Channel permission relay is opt-in; AgentBridge does not declare it."),
     ("claude", "busy_session_handling", "UNKNOWN", ""),
-    ("claude", "automatic_result_extraction", "UNKNOWN", "Not provided by channels; AgentRelay relies on explicit relay_complete_task."),
+    ("claude", "automatic_result_extraction", "UNKNOWN", "Not provided by channels; AgentBridge relies on explicit relay_complete_task."),
     ("codex", "mcp_tool_invocation", "DOCUMENTED", "`[mcp_servers.*]` in ~/.codex/config.toml / `codex mcp add`."),
     ("codex", "session_discovery", "DOCUMENTED", "App Server `thread/list`, `thread/loaded/list` (present in installed schema)."),
     ("codex", "session_resumption", "DOCUMENTED", "App Server `thread/resume`; `codex resume`."),

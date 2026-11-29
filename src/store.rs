@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 pub fn data_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("AGENTRELAY_HOME") {
+    if let Ok(p) = std::env::var("AGENTBRIDGE_HOME") {
         return PathBuf::from(p);
     }
     #[cfg(windows)]
@@ -13,7 +13,7 @@ pub fn data_dir() -> PathBuf {
     #[cfg(not(windows))]
     let base = std::env::var("XDG_DATA_HOME")
         .unwrap_or_else(|_| format!("{}/.local/share", std::env::var("HOME").unwrap_or_default()));
-    PathBuf::from(base).join("AgentRelay")
+    PathBuf::from(base).join("AgentBridge")
 }
 
 pub fn now() -> String {

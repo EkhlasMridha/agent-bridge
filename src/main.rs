@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 #[derive(Parser)]
 #[command(
-    name = "agentrelay",
+    name = "agentbridge",
     version,
     about = "Local MCP relay for autonomous Claude Code <-> Codex task delegation"
 )]
@@ -104,20 +104,20 @@ enum DaemonCmd {
 enum McpCmd {
     /// Run as an MCP stdio server bound to the shared daemon
     Serve {
-        #[arg(long, env = "AGENTRELAY_ALIAS")]
+        #[arg(long, env = "AGENTBRIDGE_ALIAS")]
         alias: Option<String>,
-        #[arg(long, env = "AGENTRELAY_PROVIDER", default_value = "claude", value_parser = ["claude", "codex"])]
+        #[arg(long, env = "AGENTBRIDGE_PROVIDER", default_value = "claude", value_parser = ["claude", "codex"])]
         provider: String,
-        #[arg(long, env = "AGENTRELAY_ROLE", default_value = "")]
+        #[arg(long, env = "AGENTBRIDGE_ROLE", default_value = "")]
         role: String,
-        #[arg(long, env = "AGENTRELAY_PROJECT", default_value = "")]
+        #[arg(long, env = "AGENTBRIDGE_PROJECT", default_value = "")]
         project: String,
-        #[arg(long, env = "AGENTRELAY_SESSION_ID", default_value = "")]
+        #[arg(long, env = "AGENTBRIDGE_SESSION_ID", default_value = "")]
         session_id: String,
         #[arg(long, value_delimiter = ',')]
         capabilities: Vec<String>,
         /// claude: channel (default). codex: none | codex-queue (EXPERIMENTAL, unverified)
-        #[arg(long, env = "AGENTRELAY_ACTIVATION")]
+        #[arg(long, env = "AGENTBRIDGE_ACTIVATION")]
         activation: Option<String>,
         /// Do not declare the claude/channel capability
         #[arg(long)]
@@ -201,7 +201,7 @@ fn out(v: &Value) {
 async fn rpc(method: &str, params: Value) -> anyhow::Result<Value> {
     let c = daemon::Client::connect()
         .await
-        .map_err(|_| anyhow::anyhow!("daemon not running (try `agentrelay daemon start`)"))?;
+        .map_err(|_| anyhow::anyhow!("daemon not running (try `agentbridge daemon start`)"))?;
     c.call(method, params).await.map_err(|e| {
         anyhow::anyhow!(
             "{} {}",
@@ -218,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_env("AGENTRELAY_LOG")
+            tracing_subscriber::EnvFilter::try_from_env("AGENTBRIDGE_LOG")
                 .unwrap_or_else(|_| "info".into()),
         )
         .init();
@@ -359,7 +359,7 @@ async fn main() -> anyhow::Result<()> {
         }
         Cmd::EmergencyStop => {
             rpc("control", json!({"action": "emergency_stop"})).await?;
-            println!("emergency stop engaged; `agentrelay resume` to clear");
+            println!("emergency stop engaged; `agentbridge resume` to clear");
         }
         Cmd::Activation { alias, state } => {
             rpc(

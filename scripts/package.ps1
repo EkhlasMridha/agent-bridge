@@ -1,16 +1,16 @@
-# Builds dist\AgentRelay-<version>-win-x64.zip (exe + installer + README + checksum)
+# Builds dist\AgentBridge-<version>-win-x64.zip (exe + installer + README + checksum)
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $env:CARGO_INCREMENTAL = "0"
-if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\agentrelay-target" }
+if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = "$env:LOCALAPPDATA\agentbridge-target" }
 Push-Location $root
 cargo build --release
 if ($LASTEXITCODE -ne 0) { throw "build failed" }
 $ver = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
-$stage = Join-Path $root "dist\AgentRelay-$ver-win-x64"
+$stage = Join-Path $root "dist\AgentBridge-$ver-win-x64"
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
-Copy-Item "$env:CARGO_TARGET_DIR\release\agentrelay.exe" $stage
+Copy-Item "$env:CARGO_TARGET_DIR\release\agentbridge.exe" $stage
 Copy-Item "$root\dist-src\*" $stage
 Copy-Item "$root\integrations" $stage -Recurse
 Copy-Item "$root\docs\SETUP_GUIDE.md","$root\docs\provider-capabilities.md" $stage

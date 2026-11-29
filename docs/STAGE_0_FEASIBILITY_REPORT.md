@@ -21,7 +21,7 @@ No supported route to push into an *existing Codex Desktop* conversation is esta
 None demonstrated against real providers yet.
 
 ## 7. Recommended architecture (hypothesis to be tested)
-- **Claude → live session:** AgentRelay's MCP gateway *is* the channel (`claude/channel` capability). Highest-priority candidate.
+- **Claude → live session:** AgentBridge's MCP gateway *is* the channel (`claude/channel` capability). Highest-priority candidate.
 - **Codex:** (a) test whether Desktop honours `codex queue … --resume`; (b) test App Server `turn/start` against a *relay-managed* thread; (c) only then consider UI Automation. Until one is verified, Codex agents are **messaging-only/inbox** for incoming work (they can still *send* work and receive results via `relay_wait_for_response`).
 Expected gate if tests fail on Codex: **Gate B (mixed)** — Claude live, Codex resumed/managed.
 
@@ -31,7 +31,7 @@ Expected gate if tests fail on Codex: **Gate B (mixed)** — Claude live, Codex 
 3. Channel availability depends on account/org eligibility (unknown).
 
 ## 9. Required configuration
-`agentrelay setup claude|codex` (dry-run available); per-session `AGENTRELAY_ALIAS`; Claude launched with `--dangerously-load-development-channels server:agentrelay`.
+`agentbridge setup claude|codex` (dry-run available); per-session `AGENTBRIDGE_ALIAS`; Claude launched with `--dangerously-load-development-channels server:agentbridge`.
 
 ## 10. Security implications
 Channel flag skips an Anthropic allowlist; use only with this local server. Daemon: loopback + random token in a user-profile file; sender identity bound to the connection, not arguments; relay messages are labelled as agent-originated. No native-approval bypass flags are used anywhere. Cooperative only: a local process running as the same user can read the token file.

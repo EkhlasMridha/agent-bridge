@@ -1,8 +1,8 @@
 [package]
-name = "agentrelay"
+name = "agentbridge"
 version = "0.1.0"
 edition = "2021"
-description = "AgentRelay: local MCP server relaying tasks between Claude Code and Codex sessions"
+description = "AgentBridge: local MCP server relaying tasks between Claude Code and Codex sessions"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "sync", "time", "process", "signal", "fs"] }

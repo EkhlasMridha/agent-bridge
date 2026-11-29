@@ -48,8 +48,18 @@ if (-not $DryRun) {
       if ($LASTEXITCODE -ne 0) { throw 'Could not stop the existing AgentBridge daemon; installation was not updated.' }
       foreach ($daemon in $daemons) {
         Wait-Process -Id $daemon.ProcessId -Timeout 15 -ErrorAction SilentlyContinue
+      }
+      # `daemon stop` only reaches the daemon recorded in daemon.json. Older builds could leave a second,
+      # orphaned daemon behind. These are daemons of this exact executable (never sessions, which the
+      # preflight above already refused), and all state is in SQLite, so ending a survivor is safe.
+      foreach ($daemon in $daemons) {
         if (Get-Process -Id $daemon.ProcessId -ErrorAction SilentlyContinue) {
-          throw "AgentBridge daemon PID $($daemon.ProcessId) has not exited. Close sessions, then retry."
+          Write-Host "  stopping leftover AgentBridge daemon PID $($daemon.ProcessId)"
+          Stop-Process -Id $daemon.ProcessId -Force -ErrorAction SilentlyContinue
+          Wait-Process -Id $daemon.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+          if (Get-Process -Id $daemon.ProcessId -ErrorAction SilentlyContinue) {
+            throw "AgentBridge daemon PID $($daemon.ProcessId) could not be stopped. Close sessions, then retry."
+          }
         }
       }
     }

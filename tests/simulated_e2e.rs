@@ -528,3 +528,51 @@ fn build_version_is_reported_by_cli_and_daemon() {
     let st = cli(&home, &["daemon", "status"]);
     assert!(st.contains(&build), "daemon should report its build {build}: {st}");
 }
+
+#[test]
+fn only_one_daemon_can_run_at_a_time() {
+    let dir = std::env::temp_dir().join(format!("agentbridge-lock-{}", std::process::id()));
+    let home = dir.to_str().unwrap().to_string();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _stop = StopDaemon(home.clone());
+    let spawn = || {
+        Command::new(bin())
+            .args(["daemon", "run"])
+            .env("AGENTBRIDGE_HOME", &home)
+            .env("CODEX_HOME", &home)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    // two daemons started at the same instant (what two gateways starting together do)
+    let (mut a, mut b) = (spawn(), spawn());
+    let t0 = std::time::Instant::now();
+    let mut loser_ok = None;
+    while t0.elapsed() < Duration::from_secs(15) && loser_ok.is_none() {
+        for c in [&mut a, &mut b] {
+            if let Some(st) = c.try_wait().unwrap() {
+                loser_ok = Some(st.success());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(loser_ok, Some(false), "exactly one daemon must lose and exit with an error");
+    // the survivor is the real daemon: it answers, and stopping it ends it
+    assert!(cli(&home, &["daemon", "status"]).contains("pid"));
+    cli(&home, &["daemon", "stop"]);
+    let t1 = std::time::Instant::now();
+    let mut done = false;
+    while t1.elapsed() < Duration::from_secs(10) {
+        if a.try_wait().unwrap().is_some() && b.try_wait().unwrap().is_some() {
+            done = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !done {
+        let _ = a.kill();
+        let _ = b.kill();
+    }
+    assert!(done, "no daemon may outlive `daemon stop`");
+}

@@ -16,12 +16,33 @@ pub fn info_path() -> std::path::PathBuf {
     data_dir().join("daemon.json")
 }
 
-pub async fn run_daemon() -> Result<()> {
-    if Client::connect().await.is_ok() {
-        return Err(anyhow!(
-            "an AgentBridge daemon is already running for this user"
-        ));
+/// Take the per-user single-daemon lock. The OS releases it when the process exits or crashes, so it
+/// can never go stale. If another process holds it we wait briefly (it may be shutting down during a
+/// restart) but give up at once when a live daemon answers.
+async fn acquire_daemon_lock(dir: &std::path::Path) -> Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join("daemon.lock"))?;
+    for _ in 0..40 {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Client::connect().await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
     }
+    Err(anyhow!(
+        "an AgentBridge daemon is already running for this user"
+    ))
+}
+
+pub async fn run_daemon() -> Result<()> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir)?;
     #[cfg(unix)]
@@ -29,6 +50,8 @@ pub async fn run_daemon() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     }
+    // must come before opening the store (which runs crash recovery) so two daemons never share it
+    let _single_daemon = acquire_daemon_lock(&dir).await?;
     let hub = Hub::new(Store::open(&dir.join("relay.db"))?);
     let listener = TcpListener::bind("127.0.0.1:0").await?; // loopback only
     let port = listener.local_addr()?.port();
